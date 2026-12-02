@@ -152,6 +152,7 @@ def train_cli(
 
     lora_alpha = 32
     lora_dropout = 0.05
+    lora_target_modules: list[str] | str | None = None
     max_length = 256
     warmup_ratio = 0.05
     logging_steps = 10
@@ -174,6 +175,7 @@ def train_cli(
         lora_r = int(l_cfg.get("r", lora_r))
         lora_alpha = int(l_cfg.get("lora_alpha", lora_alpha))
         lora_dropout = float(l_cfg.get("lora_dropout", lora_dropout))
+        lora_target_modules = l_cfg.get("target_modules", lora_target_modules)
         output_dir = Path(t_cfg.get("output_dir", output_dir))
         versioned = bool(t_cfg.get("versioned", versioned))
         if description is None:
@@ -219,6 +221,7 @@ def train_cli(
         lora_r=lora_r,
         lora_alpha=lora_alpha,
         lora_dropout=lora_dropout,
+        lora_target_modules=lora_target_modules,
         tuning_mode=quant_settings["tuning_mode"],
         use_4bit=quant_settings["use_4bit"],
         use_8bit=quant_settings["use_8bit"],

@@ -102,11 +102,12 @@ class SMSTrainingPipeline:
 
     def __init__(
         self,
-        model_id: str = "Qwen/Qwen3.5-2B",
+        model_id: str = "Qwen/Qwen3.5-4B",
         output_dir: str | Path = "./output/qwen-sms-lora",
         lora_r: int = 16,
         lora_alpha: int = 32,
         lora_dropout: float = 0.05,
+        lora_target_modules: list[str] | str | None = None,
         tuning_mode: str | None = None,
         use_4bit: bool | None = None,
         use_8bit: bool | None = None,
@@ -152,6 +153,7 @@ class SMSTrainingPipeline:
             r=lora_r,
             lora_alpha=lora_alpha,
             lora_dropout=lora_dropout,
+            target_modules=lora_target_modules,
         )
 
         self.tokenizer: PreTrainedTokenizer | None = None
@@ -264,8 +266,14 @@ class SMSTrainingPipeline:
     ) -> None:
         """Persist rich reproducibility & change metadata alongside the saved adapter."""
         target_modules = getattr(self.lora_config, "target_modules", None)
-        if isinstance(target_modules, set):
-            target_modules = sorted(target_modules)
+        if isinstance(target_modules, str):
+            serialized_targets: list[str] | str = target_modules
+        elif isinstance(target_modules, set):
+            serialized_targets = sorted(target_modules)
+        elif target_modules is not None:
+            serialized_targets = list(target_modules)
+        else:
+            serialized_targets = []
 
         metadata = {
             "run_id": self.run_id,
@@ -283,7 +291,7 @@ class SMSTrainingPipeline:
                 "r": self.lora_config.r,
                 "lora_alpha": self.lora_config.lora_alpha,
                 "lora_dropout": self.lora_config.lora_dropout,
-                "target_modules": list(target_modules) if target_modules else [],
+                "target_modules": serialized_targets,
                 "use_4bit": self.use_4bit,
                 "use_8bit": self.use_8bit,
                 **(

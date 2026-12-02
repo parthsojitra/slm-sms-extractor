@@ -76,7 +76,7 @@ class Settings:
     # ------------------------------------------------------------------
     @property
     def model_id(self) -> str:
-        return os.getenv("SLM_MODEL_ID", "Qwen/Qwen3.5-2B")
+        return os.getenv("SLM_MODEL_ID", "Qwen/Qwen3.5-4B")
 
     @property
     def model_revision(self) -> str | None:

@@ -4,6 +4,7 @@
 import argparse
 import json
 
+from slm_sms.core.config import settings
 from slm_sms.inference.engine import SMSExtractorEngine
 
 
@@ -16,7 +17,7 @@ def main():
         default="[VM-HDFCBK] Rs.1,450.00 debited from A/c **4821 on 23-11-26 to swiggy@axisbank (UPI Ref: 432819284129). Avl Bal: Rs.34,210.50.",
         help="SMS text to parse",
     )
-    parser.add_argument("--model_id", type=str, default="Qwen/Qwen3.5-2B", help="Model ID")
+    parser.add_argument("--model_id", type=str, default=settings.model_id, help="Model ID")
     parser.add_argument("--adapter_path", type=str, default=None, help="LoRA adapter directory")
     args = parser.parse_args()
 

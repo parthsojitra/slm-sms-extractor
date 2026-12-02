@@ -8,7 +8,7 @@ Usage
        SLM_LAZY_LOAD=true uv run python scripts/serve.py
 
    For realistic load testing against a model-loaded server:
-       uv run python scripts/serve.py --model_id Qwen/Qwen3.5-2B
+       uv run python scripts/serve.py --model_id Qwen/Qwen3.5-4B
 
 2. Run Locust:
        # Interactive web UI (http://localhost:8089)

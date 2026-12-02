@@ -19,12 +19,13 @@ def test_load_generation_yaml_config():
 
 def test_load_train_yaml_config():
     cfg = load_yaml_config(PROJECT_ROOT / "config" / "train_config.yaml")
-    assert cfg["model"]["model_id"] == "Qwen/Qwen3.5-2B"
-    assert cfg["model"]["tuning_mode"] == "lora"
+    assert cfg["model"]["model_id"] == "Qwen/Qwen3.5-4B"
+    assert cfg["model"]["tuning_mode"] == "qlora"
     assert cfg["qlora"]["bits"] == 4
     assert cfg["qlora"]["quant_type"] == "nf4"
     assert cfg["qlora"]["double_quant"] is True
     assert cfg["lora"]["r"] == 16
+    assert cfg["lora"]["target_modules"] == "all-linear"
     assert cfg["training"]["num_train_epochs"] >= 1
     assert cfg["training"]["gradient_checkpointing"] is True
 

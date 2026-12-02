@@ -115,6 +115,7 @@ def main():
     versioned = not args.no_versioned
     description = args.description
     resolved_model_id = args.model_id
+    lora_target_modules = None
     init_adapter_path = args.init_adapter
     resume_from_checkpoint = args.resume_from_checkpoint
     raw_cfg = None
@@ -128,6 +129,7 @@ def main():
             resolved_model_id = m_cfg.get("model_id")
         args.lora_r = int(l_cfg.get("r", args.lora_r))
         args.lora_alpha = int(l_cfg.get("lora_alpha", args.lora_alpha))
+        lora_target_modules = l_cfg.get("target_modules")
         args.output_dir = str(t_cfg.get("output_dir", args.output_dir))
         if not args.no_versioned:
             versioned = bool(t_cfg.get("versioned", versioned))
@@ -173,6 +175,7 @@ def main():
         output_dir=args.output_dir,
         lora_r=args.lora_r,
         lora_alpha=args.lora_alpha,
+        lora_target_modules=lora_target_modules,
         tuning_mode=quant_settings["tuning_mode"],
         use_4bit=quant_settings["use_4bit"],
         use_8bit=quant_settings["use_8bit"],

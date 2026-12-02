@@ -104,8 +104,8 @@ class SMSEntity(BaseModel):
     @classmethod
     def from_raw_text(cls, text: str) -> SMSEntity:
         """Parse raw model output containing JSON markdown or raw JSON."""
-        # Find JSON block enclosed in ```json ... ``` or first { ... }
-        clean_text = text.strip()
+        # Strip any Qwen3.5 <think>...</think> reasoning block before extracting JSON
+        clean_text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
         markdown_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", clean_text, re.DOTALL)
         if markdown_match:
             clean_text = markdown_match.group(1)

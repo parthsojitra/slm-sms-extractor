@@ -3,7 +3,7 @@
 PYTHON           ?= .venv/bin/python
 UV               ?= uv
 
-MODEL_ID         ?= Qwen/Qwen3.5-2B
+MODEL_ID         ?= Qwen/Qwen3.5-4B
 DATA_DIR         ?= ./data
 OUTPUT_DIR       ?= ./output/qwen-sms-lora
 MERGED_DIR       ?= ./models/qwen-sms-merged

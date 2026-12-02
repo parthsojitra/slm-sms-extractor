@@ -8,12 +8,13 @@ import torch
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from slm_sms.core.config import settings
 from slm_sms.models.model_loader import resolve_adapter_path
 
 
 def main():
     parser = argparse.ArgumentParser(description="Merge LoRA adapter into base model")
-    parser.add_argument("--base_model", type=str, default="Qwen/Qwen3.5-2B", help="Base model ID")
+    parser.add_argument("--base_model", type=str, default=settings.model_id, help="Base model ID")
     parser.add_argument("--adapter_path", type=str, required=True, help="Path to LoRA adapter")
     parser.add_argument("--output_dir", type=str, required=True, help="Path for merged model")
     parser.add_argument(

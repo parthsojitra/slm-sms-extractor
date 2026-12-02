@@ -61,6 +61,18 @@ Hope that helps!"""
     assert entity.merchant == "ZOMATO"
 
 
+def test_sms_entity_from_raw_text_strips_think_block():
+    output = (
+        "<think>Parse step {draft_ignore: 123} carefully before answering.</think>\n"
+        '{"type":"debit","amount":500.0,"currency":"INR","merchant":"Swiggy","account":"4821","spam":false}'
+    )
+    entity = SMSEntity.from_raw_text(output)
+    assert entity.type == "debit"
+    assert entity.amount == 500.0
+    assert entity.merchant == "Swiggy"
+    assert entity.account == "4821"
+
+
 def test_chat_sample_structure():
     sample = SMSChatSample(
         messages=[

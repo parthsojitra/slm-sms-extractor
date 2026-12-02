@@ -704,6 +704,23 @@ def test_pipeline_records_qlora_metadata_and_cli_flags(tmp_path, dummy_tokenizer
     monkeypatch.setattr(trainer_mod, "SMSTrainingPipeline", StubPipeline)
 
     runner = CliRunner()
+    # CLI `--mode lora` overrides YAML default `tuning_mode: "qlora"` and forwards `lora.target_modules`
+    res_lora = runner.invoke(
+        app,
+        [
+            "train",
+            "--config",
+            "config/train_config.yaml",
+            "--mode",
+            "lora",
+        ],
+    )
+    assert res_lora.exit_code == 0, res_lora.output
+    assert seen["init"]["model_id"] == "Qwen/Qwen3.5-4B"
+    assert seen["init"]["tuning_mode"] == "lora"
+    assert seen["init"]["use_4bit"] is False
+    assert seen["init"]["lora_target_modules"] == "all-linear"
+
     res = runner.invoke(
         app,
         [
@@ -726,7 +743,7 @@ def test_pipeline_records_qlora_metadata_and_cli_flags(tmp_path, dummy_tokenizer
     assert seen["init"]["bnb_4bit_quant_type"] == "fp4"
     assert seen["init"]["bnb_4bit_use_double_quant"] is False
 
-    # Verify scripts/train.py also honors --model_id over config/train_config.yaml
+    # Verify scripts/train.py also honors --model_id and forwards lora.target_modules
     import importlib.util
     import sys
 
@@ -745,16 +762,90 @@ def test_pipeline_records_qlora_metadata_and_cli_flags(tmp_path, dummy_tokenizer
             "--config",
             "config/train_config.yaml",
             "--model_id",
-            "Qwen/Qwen2.5-7B-Instruct",
+            "Qwen/Qwen3.5-4B",
             "--tuning_mode",
             "qlora",
         ],
     )
     train_script.main()
-    assert seen["init"]["model_id"] == "Qwen/Qwen2.5-7B-Instruct"
+    assert seen["init"]["model_id"] == "Qwen/Qwen3.5-4B"
     assert seen["init"]["tuning_mode"] == "qlora"
+    assert seen["init"]["lora_target_modules"] == "all-linear"
 
     # And `slm-sms runs` renders the Mode column cleanly
     runs_res = runner.invoke(app, ["runs", "--output-dir", str(out_root)])
     assert runs_res.exit_code == 0
     assert "qlora-4bit" in runs_res.output
+
+
+def test_qwen35_hybrid_all_linear_lora_and_metadata(tmp_path, dummy_tokenizer):
+    """Verify Qwen3.5 hybrid attention + GatedDeltaNet layers receive LoRA with 'all-linear'."""
+    import json
+
+    from transformers import AutoModelForCausalLM, Qwen3_5TextConfig
+
+    from slm_sms.models.model_loader import get_lora_config, setup_peft_model
+
+    tiny_cfg = Qwen3_5TextConfig(
+        vocab_size=200,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+    )
+    base_model = AutoModelForCausalLM.from_config(tiny_cfg)
+    lora_cfg = get_lora_config(r=4, lora_alpha=8, lora_dropout=0.0)
+    assert lora_cfg.target_modules == "all-linear"
+
+    peft_model = setup_peft_model(base_model, lora_config=lora_cfg)
+    adapted_modules = {
+        name.split(".lora_")[0].rsplit(".", 1)[-1]
+        for name, _ in peft_model.named_parameters()
+        if "lora_" in name
+    }
+    assert {"q_proj", "v_proj", "in_proj_qkv", "out_proj", "gate_proj", "down_proj"}.issubset(
+        adapted_modules
+    )
+
+    ds = DatasetDict(
+        {
+            "train": Dataset.from_list(
+                [
+                    {
+                        "messages": [
+                            {"role": "system", "content": "hi"},
+                            {"role": "user", "content": "hi user"},
+                            {"role": "assistant", "content": "hi assistant hi"},
+                        ]
+                    }
+                ]
+            )
+        }
+    )
+    p = SMSTrainingPipeline(
+        model_id="Qwen/Qwen3.5-4B",
+        output_dir=tmp_path / "qwen35_hybrid",
+        lora_r=4,
+        lora_alpha=8,
+        lora_target_modules="all-linear",
+        tuning_mode="qlora",
+        run_name="q35",
+    )
+    p.model = peft_model
+    p.tokenizer = dummy_tokenizer
+    p.train(
+        dataset=ds,
+        num_train_epochs=1,
+        per_device_train_batch_size=1,
+        eval_steps=None,
+        logging_steps=1,
+    )
+    meta = json.loads((p.output_dir / "run_metadata.json").read_text())
+    assert meta["model_id"] == "Qwen/Qwen3.5-4B"
+    assert meta["lora"]["target_modules"] == "all-linear"

@@ -1,13 +1,15 @@
-# Training configuration for Qwen fine-tuning on Indian SMS data
+# Training configuration for Qwen3.5-4B fine-tuning on Indian SMS data
 model:
-  model_id: "Qwen/Qwen3.5-2B"
+  model_id: "Qwen/Qwen3.5-4B"
   alternative_models:
-    - "Qwen/Qwen2.5-1.5B-Instruct"
+    - "Qwen/Qwen3.5-2B"
+    - "Qwen/Qwen3.5-0.8B"
+    - "Qwen/Qwen3.5-9B"
     - "Qwen/Qwen2.5-3B-Instruct"
-    - "Qwen/Qwen2.5-0.5B-Instruct"
+    - "Qwen/Qwen2.5-1.5B-Instruct"
   trust_remote_code: true
-  # Fine-tuning method: "lora" (fp16/bf16 base) or "qlora" (4-bit/8-bit quantized base)
-  tuning_mode: "lora"
+  # Fine-tuning method: "lora" (fp16/bf16 base) or "qlora" (4-bit/8-bit quantized base; recommended for 4B on 16GB)
+  tuning_mode: "qlora"
   use_4bit: null        # Optional override (null = follow tuning_mode + qlora.bits)
   use_8bit: null        # Optional override (set true or qlora.bits: 8 for 8-bit)
 
@@ -21,14 +23,9 @@ lora:
   r: 16
   lora_alpha: 32
   lora_dropout: 0.05
-  target_modules:
-    - "q_proj"
-    - "k_proj"
-    - "v_proj"
-    - "o_proj"
-    - "gate_proj"
-    - "up_proj"
-    - "down_proj"
+  # Adapts all linear layers across Qwen3.5's hybrid attention (q/k/v/o_proj),
+  # GatedDeltaNet linear-attention (in_proj_qkv/z/a/b, out_proj), and MLP blocks.
+  target_modules: "all-linear"
 
 training:
   num_train_epochs: 1
@@ -45,7 +42,7 @@ training:
   save_total_limit: 2
   output_dir: "./output/qwen-sms-lora"
   versioned: true
-  description: "Baseline Qwen3.5-2B LoRA run on Indian SMS corpus"
+  description: "Baseline Qwen3.5-4B 4-bit QLoRA run on Indian SMS corpus"
   # Warm-start new version from an existing LoRA adapter (e.g. "./output/qwen-sms-lora/latest")
   init_adapter_path: null
   # Exact mid-run resume from a trainer checkpoint dir (e.g. "./output/qwen-sms-lora/checkpoint-125")

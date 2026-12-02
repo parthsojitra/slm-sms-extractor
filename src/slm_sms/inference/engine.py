@@ -32,7 +32,7 @@ class SMSExtractorEngine:
 
     def __init__(
         self,
-        model_id_or_path: str = "Qwen/Qwen3.5-2B",
+        model_id_or_path: str = "Qwen/Qwen3.5-4B",
         adapter_path: str | None = None,
         device: str | None = None,
         torch_dtype: torch.dtype | None = None,

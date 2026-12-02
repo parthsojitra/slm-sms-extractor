@@ -4,6 +4,7 @@
 import argparse
 import json
 
+from slm_sms.core.config import settings
 from slm_sms.data.dataset import load_jsonl
 from slm_sms.inference.engine import SMSExtractorEngine
 from slm_sms.training.metrics import compute_extraction_metrics
@@ -14,7 +15,7 @@ def main():
     parser.add_argument(
         "--test_file", type=str, default="./data/test.jsonl", help="Test JSONL file"
     )
-    parser.add_argument("--model_id", type=str, default="Qwen/Qwen3.5-2B", help="Model ID")
+    parser.add_argument("--model_id", type=str, default=settings.model_id, help="Model ID")
     parser.add_argument("--adapter_path", type=str, default=None, help="LoRA adapter directory")
     parser.add_argument("--max_samples", type=int, default=100, help="Max test samples to evaluate")
     args = parser.parse_args()

@@ -5,7 +5,7 @@
 [![Hugging Face](https://img.shields.io/badge/Hugging%20Face-Transformers%20%7C%20PEFT%20%7C%20TRL-FFD21E.svg?logo=huggingface&logoColor=black)](https://huggingface.co)
 [![FastAPI](https://img.shields.io/badge/FastAPI-Microservice-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 
-An end-to-end Small Language Model (SLM) pipeline to fine-tune **Qwen3.5 2B** (with **Qwen2.5** support) for structured JSON entity extraction from Indian SMS messages—covering banking debits/credits, UPI payments, OTPs, bill due notices, and spam/phishing detection.
+An end-to-end Small Language Model (SLM) pipeline to fine-tune **Qwen3.5 4B** (with **Qwen3.5 2B/0.8B/9B** and **Qwen2.5** support) for structured JSON entity extraction from Indian SMS messages—covering banking debits/credits, UPI payments, OTPs, bill due notices, and spam/phishing detection.
 
 Includes **both** an interactive **Jupyter Notebook** and a production-ready **Python package, CLI, and FastAPI/Gunicorn microservice**.
 
@@ -40,7 +40,7 @@ flowchart TD
     end
 
     subgraph TrainingPipeline ["Fine-Tuning Pipeline (PEFT + TRL)"]
-        D["Base Model: Qwen/Qwen3.5-2B"] --> E["LoRA Adapter Injection (q, k, v, o, gate, up, down proj)"]
+        D["Base Model: Qwen/Qwen3.5-4B"] --> E["LoRA Adapter Injection (all-linear: attention + GatedDeltaNet + MLP)"]
         C --> F["TRL SFTTrainer"]
         E --> F
         F --> G["LoRA Weights (output/qwen-sms-lora)"]
@@ -60,7 +60,7 @@ flowchart TD
 ## ✨ Key Features
 
 - **Fast Package Management with `uv`**: Deterministic environment and lockfile (`pyproject.toml` + `uv.lock`) targeting Python `3.12` (`>=3.12, <3.13`).
-- **Qwen Fine-Tuning via PEFT + TRL**: Default `Qwen/Qwen3.5-2B` (plus `Qwen/Qwen2.5-1.5B-Instruct`, `3B`, `0.5B` configs in `config/train_config.yaml`) with automatic versioned training runs (`runs/<timestamp>/` + atomic `latest` symlink + `run_metadata.json`), 4-bit/8-bit QLoRA on CUDA, `float16` on Apple Silicon MPS, and CPU fallback.
+- **Qwen Fine-Tuning via PEFT + TRL**: Default `Qwen/Qwen3.5-4B` in `qlora` mode (`4-bit NF4`) with `all-linear` LoRA targets across Qwen3.5 hybrid attention & GatedDeltaNet layers (plus `Qwen/Qwen3.5-2B`, `0.8B`, `9B`, and `Qwen2.5` alternatives in `config/train_config.yaml`), automatic versioned training runs (`runs/<timestamp>/` + atomic `latest` symlink + `run_metadata.json`), CUDA/MPS QLoRA, `float16`/`bfloat16` LoRA, and CPU fallback.
 - **Domain-Specific Indian SMS Synthesizer (`IndianSMSGenerator`)**:
   - Covers 10 Indian banks (`VM-HDFCBK`, `AD-ICICIB`, `BZ-SBIINB`, `AX-AXISBK`, `VK-KOTAKB`, etc.), 32 merchants/VPAs, 7 UPI apps, OTPs, utility/credit-card bills, and spam/phishing messages.
   - **True Indian Number Formatting**: Formats currency using Indian lakh/crore grouping (`1,45,000.00`, `14,50,000.00`).
@@ -202,7 +202,7 @@ cp .env.example .env
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SLM_MODEL_ID` | `Qwen/Qwen3.5-2B` | Hugging Face model ID or local model directory |
+| `SLM_MODEL_ID` | `Qwen/Qwen3.5-4B` | Hugging Face model ID or local model directory |
 | `SLM_MODEL_REVISION` | *unset* | Git commit hash to pin model & tokenizer downloads |
 | `SLM_ADAPTER_PATH` | *unset* | Path to fine-tuned LoRA adapter weights |
 | `HF_HOME` | `~/.cache/huggingface` | Persistent directory for cached model weights |
@@ -272,33 +272,38 @@ uv run python scripts/generate_data.py --samples 2500 --output_dir ./data --seed
 Fine-tuning uses **PEFT LoRA** and **TRL `SFTTrainer`** (`src/slm_sms/training/trainer.py`). Precision flags (`bf16`, `fp16`, `use_cpu`) and `SFTTrainer` kwargs (`processing_class` vs `tokenizer`) are resolved dynamically based on your hardware and installed TRL version.
 
 ### Hardware & Adaptation Modes (LoRA vs QLoRA)
-- **Standard LoRA (`tuning_mode: "lora"`, default)**: Trains LoRA adapters over unquantized base weights (`bfloat16`/`float16` on CUDA, `float16` on Apple Silicon MPS, `float32` on CPU).
-- **Quantized LoRA (`tuning_mode: "qlora"`)**: Loads frozen base weights in **4-bit NF4/FP4** (or **8-bit**) via `bitsandbytes` on **CUDA or Apple Silicon MPS** (requires a `bitsandbytes` build supporting your device; fails fast with install guidance if missing instead of silently loading full-precision weights).
-  - Switch globally in `config/train_config.yaml` (`model.tuning_mode: "qlora"` + `qlora:` section), via `.env` (`SLM_TUNING_MODE=qlora`), via CLI (`--mode qlora` / `--4bit`), via `Makefile` (`TUNING_MODE=qlora` or `make train-qlora`), or in Section 5 of the notebook (`TUNING_MODE = "qlora"`).
+- **Quantized LoRA (`tuning_mode: "qlora"`, default for Qwen3.5-4B)**: Loads frozen base weights in **4-bit NF4/FP4** (or **8-bit**) via `bitsandbytes` on **CUDA or Apple Silicon MPS** (requires a `bitsandbytes` build supporting your device; fails fast with install guidance if missing instead of silently loading full-precision weights).
+- **Standard LoRA (`tuning_mode: "lora"`)**: Trains LoRA adapters over unquantized base weights (`bfloat16`/`float16` on CUDA, `float16` on Apple Silicon MPS, `float32` on CPU).
+  - Switch anytime in `config/train_config.yaml` (`model.tuning_mode: "lora" | "qlora"` + `qlora:` section), via `.env` (`SLM_TUNING_MODE=lora`), via CLI (`--mode lora` / `--no-4bit`), via `Makefile` (`TUNING_MODE=lora`), or in Section 5 of the notebook (`TUNING_MODE = "lora"`).
 
 ### Target LoRA Modules
-```python
-["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+```yaml
+# Covers Qwen3.5 full-attention, GatedDeltaNet linear-attention, and MLP linear projections
+target_modules: "all-linear"
 ```
 
 ### Run Training
 ```bash
-# Via CLI (standard LoRA by default)
+# Default Qwen3.5-4B 4-bit QLoRA via config/train_config.yaml
+uv run slm-sms train --config config/train_config.yaml --description "Qwen3.5-4B 4-bit QLoRA run"
+
+# Or override model ID / hyperparams directly on CLI
 uv run slm-sms train \
-  --model-id "Qwen/Qwen3.5-2B" \
+  --model-id "Qwen/Qwen3.5-4B" \
+  --mode qlora \
   --data-dir ./data \
   --output-dir ./output/qwen-sms-lora \
   --epochs 3 \
-  --batch-size 4 \
-  --grad-accum 4 \
+  --batch-size 1 \
+  --grad-accum 16 \
   --learning-rate 2e-4
 
-# Switch between LoRA and 4-bit QLoRA via --mode (or --4bit / --8bit)
-uv run slm-sms train --config config/train_config.yaml --mode qlora --description "4-bit QLoRA run"
+# Switch between QLoRA and unquantized LoRA via --mode
 uv run slm-sms train --config config/train_config.yaml --mode lora
+uv run slm-sms train --config config/train_config.yaml --mode qlora
 
 # Or via Makefile
-make train-model TUNING_MODE=qlora RUN_DESC="4-bit QLoRA run"
+make train MODEL_ID=Qwen/Qwen3.5-4B TUNING_MODE=qlora RUN_DESC="Qwen3.5-4B 4-bit QLoRA"
 make train-qlora RUN_DESC="4-bit QLoRA run"
 
 # Or via standalone script (writes to output/qwen-sms-lora/runs/<timestamp>/ and updates latest symlink)
@@ -374,7 +379,7 @@ uv run python scripts/inference.py --text "489201 is your secret OTP for transac
 
 **Production (Gunicorn + `UvicornWorker`):**
 ```bash
-SLM_MODEL_ID="Qwen/Qwen3.5-2B" \
+SLM_MODEL_ID="Qwen/Qwen3.5-4B" \
 SLM_ADAPTER_PATH="./output/qwen-sms-lora" \
 uv run gunicorn slm_sms.inference.server:app -c gunicorn.conf.py
 ```
@@ -382,7 +387,7 @@ uv run gunicorn slm_sms.inference.server:app -c gunicorn.conf.py
 **Development / CLI:**
 ```bash
 # Via unified CLI
-uv run slm-sms serve --port 8000 --model-id "Qwen/Qwen3.5-2B" --adapter-path ./output/qwen-sms-lora
+uv run slm-sms serve --port 8000 --model-id "Qwen/Qwen3.5-4B" --adapter-path ./output/qwen-sms-lora
 
 # Or via script with auto-reload & .env loading
 uv run python scripts/serve.py --reload
@@ -488,7 +493,7 @@ Merge a trained LoRA adapter back into the base weights for standalone deploymen
 
 ```bash
 uv run python scripts/export_merged_model.py \
-  --base_model "Qwen/Qwen3.5-2B" \
+  --base_model "Qwen/Qwen3.5-4B" \
   --adapter_path ./output/qwen-sms-lora \
   --output_dir ./models/qwen-sms-merged
 ```
