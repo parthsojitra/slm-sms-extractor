@@ -96,3 +96,104 @@ def test_fastapi_server_endpoints():
         # Test readiness probe — 503 when engine not loaded (lazy mode)
         res_ready = client.get("/health/ready")
         assert res_ready.status_code == 503
+
+
+def test_format_prompt_disables_qwen_thinking_and_handles_legacy_tokenizers():
+    """Verify Qwen3.5 chat template uses enable_thinking=False while supporting legacy mocks."""
+    from pathlib import Path
+
+    from transformers import AutoTokenizer
+
+    engine_stub = SMSExtractorEngine.__new__(SMSExtractorEngine)
+    engine_stub.enable_thinking = False
+    msgs = engine_stub.build_prompt_messages("[VM-HDFCBK] Rs.100 debited from A/c **1234.")
+
+    class _QwenLikeTokenizer:
+        def apply_chat_template(
+            self,
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=True,
+        ):
+            assert tokenize is False
+            assert add_generation_prompt is True
+            return (
+                "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                if not enable_thinking
+                else "<|im_start|>assistant\n<think>\n"
+            )
+
+    engine_stub.tokenizer = _QwenLikeTokenizer()
+    assert engine_stub.format_prompt(msgs).endswith("<think>\n\n</think>\n\n")
+
+    class _LegacyTokenizer:
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            return f"PROMPT:{messages[-1]['content']}"
+
+    engine_stub.tokenizer = _LegacyTokenizer()
+    assert engine_stub.format_prompt(msgs) == "PROMPT:[VM-HDFCBK] Rs.100 debited from A/c **1234."
+
+    # Also verify against the saved Qwen3.5 tokenizer when present on disk
+    saved_tok_dir = Path("output/qwen-sms-lora/runs/20261202_183039")
+    if (saved_tok_dir / "tokenizer_config.json").exists():
+        engine_stub.tokenizer = AutoTokenizer.from_pretrained(saved_tok_dir)
+        rendered = engine_stub.format_prompt(msgs)
+        assert rendered.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+def test_extract_batch_slices_left_padded_prompts_cleanly():
+    """Verify extract_batch slices generated tokens from input width rather than unpadded length."""
+    import torch
+
+    class _BatchTokenizer:
+        pad_token_id = 0
+        eos_token_id = 2
+        padding_side = "right"
+
+        def apply_chat_template(
+            self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+        ):
+            return messages[1]["content"]
+
+        def __call__(self, prompts, **_kwargs):
+            # Item 0 left-padded (len 2 active + 2 pad -> width 4); Item 1 full width 4
+            ids = torch.tensor([[0, 0, 10, 11], [20, 21, 22, 23]])
+            mask = torch.tensor([[0, 0, 1, 1], [1, 1, 1, 1]])
+
+            class _Batch(dict):
+                def __init__(self):
+                    super().__init__(input_ids=ids, attention_mask=mask)
+                    self.input_ids = ids
+                    self.attention_mask = mask
+
+                def to(self, _dev):
+                    return self
+
+            return _Batch()
+
+        def decode(self, tokens, skip_special_tokens=True):
+            # Prompt token 10/11 must NOT appear in decoded generated tokens (99 = valid marker)
+            toks = tokens.tolist()
+            assert 10 not in toks and 11 not in toks and 20 not in toks
+            return '{"type":"debit","amount":100.0,"account":"1234","spam":false}'
+
+    class _BatchModel:
+        def generate(self, **kwargs):
+            # 4 prompt tokens + 2 generated tokens
+            return torch.tensor([[0, 0, 10, 11, 99, 2], [20, 21, 22, 23, 99, 2]])
+
+    engine_stub = SMSExtractorEngine.__new__(SMSExtractorEngine)
+    engine_stub.model_id_or_path = "Qwen/Qwen3.5-4B"
+    engine_stub.device = torch.device("cpu")
+    engine_stub.max_new_tokens = 128
+    engine_stub.temperature = 0.0
+    engine_stub.top_p = 0.95
+    engine_stub.enable_thinking = False
+    engine_stub.tokenizer = _BatchTokenizer()
+    engine_stub.model = _BatchModel()
+
+    results = engine_stub.extract_batch(["short", "much longer sms text"])
+    assert len(results) == 2
+    assert all(r["fallback_used"] is False for r in results)
+    assert all(r["entity"]["amount"] == 100.0 for r in results)

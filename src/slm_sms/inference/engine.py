@@ -40,6 +40,7 @@ class SMSExtractorEngine:
         temperature: float = 0.01,
         top_p: float = 0.95,
         model_revision: str | None = _DEFAULT_REVISION,
+        enable_thinking: bool = False,
     ):
         self.model_id_or_path = model_id_or_path
         self.adapter_path = resolve_adapter_path(adapter_path)
@@ -47,6 +48,7 @@ class SMSExtractorEngine:
         self.temperature = temperature
         self.top_p = top_p
         self.model_revision = model_revision
+        self.enable_thinking = enable_thinking
 
         detected_dev, detected_dtype, _ = get_device_and_dtype()
         self.device = torch.device(device) if device else detected_dev
@@ -124,6 +126,24 @@ class SMSExtractorEngine:
             {"role": "system", "content": self.SYSTEM_PROMPT},
             {"role": "user", "content": sms_text.strip()},
         ]
+
+    def format_prompt(self, messages: list[dict[str, str]]) -> str:
+        """Render chat messages for generation, honoring ``enable_thinking`` when supported."""
+        assert self.tokenizer is not None
+        use_thinking = getattr(self, "enable_thinking", False)
+        try:
+            return self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=use_thinking,
+            )
+        except TypeError:
+            return self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
 
     # ------------------------------------------------------------------
     # Regex fallback
@@ -236,11 +256,7 @@ class SMSExtractorEngine:
                 }
 
             messages = self.build_prompt_messages(sms_text)
-            formatted_prompt = self.tokenizer.apply_chat_template(
-                messages,
-                tokenize=False,
-                add_generation_prompt=True,
-            )
+            formatted_prompt = self.format_prompt(messages)
 
             inputs = self.tokenizer(formatted_prompt, return_tensors="pt").to(self.device)
             input_len = int(inputs.input_ids.shape[1])
@@ -370,14 +386,7 @@ class SMSExtractorEngine:
                 )
                 return results
 
-            prompts = [
-                self.tokenizer.apply_chat_template(
-                    self.build_prompt_messages(t),
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-                for t in sms_texts
-            ]
+            prompts = [self.format_prompt(self.build_prompt_messages(t)) for t in sms_texts]
 
             original_padding_side = self.tokenizer.padding_side
             self.tokenizer.padding_side = "left"
@@ -390,6 +399,7 @@ class SMSExtractorEngine:
             ).to(self.device)
             self.tokenizer.padding_side = original_padding_side
 
+            prompt_width = int(inputs.input_ids.shape[1])
             input_lens = inputs.attention_mask.sum(dim=1).tolist()
             total_input_tokens = int(sum(input_lens))
 
@@ -409,9 +419,7 @@ class SMSExtractorEngine:
                         eos_token_id=self.tokenizer.eos_token_id,
                     )
 
-                total_output_tokens = int(
-                    sum(max(0, len(seq) - inp_len) for seq, inp_len in zip(outputs, input_lens))
-                )
+                total_output_tokens = int(sum(max(0, len(seq) - prompt_width) for seq in outputs))
                 gen_span.set_attribute("gen_ai.usage.output_tokens", total_output_tokens)
 
             otel_metrics.input_tokens_total.add(
@@ -426,10 +434,8 @@ class SMSExtractorEngine:
 
             results = []
             fallback_count = 0
-            for i, (output_seq, inp_len, orig_text) in enumerate(
-                zip(outputs, input_lens, sms_texts)
-            ):
-                gen_tokens = output_seq[inp_len:]
+            for i, (output_seq, orig_text) in enumerate(zip(outputs, sms_texts)):
+                gen_tokens = output_seq[prompt_width:]
                 raw_response = self.tokenizer.decode(gen_tokens, skip_special_tokens=True).strip()
 
                 fallback_used = False
