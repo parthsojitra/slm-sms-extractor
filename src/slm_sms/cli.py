@@ -26,27 +26,64 @@ def generate_cli(
     output_dir: Path = typer.Option(
         Path("./data"), "--output-dir", "-o", help="Target output directory"
     ),
-    val_split: float = typer.Option(0.15, "--val-split", help="Validation set split ratio"),
-    test_split: float = typer.Option(0.05, "--test-split", help="Test set split ratio"),
+    val_split: float = typer.Option(0.10, "--val-split", help="Validation set split ratio"),
+    test_split: float = typer.Option(0.10, "--test-split", help="Test set split ratio"),
     seed: int = typer.Option(42, "--seed", help="Random seed for reproducibility"),
+    real_data: Path | None = typer.Option(
+        None,
+        "--real-data",
+        help="Optional path to labeled real SMS (.jsonl/.json/.csv) to blend into splits",
+    ),
+    holdout_templates: bool = typer.Option(
+        True,
+        "--holdout-templates/--no-holdout-templates",
+        help="Hold out distinct phrasing templates exclusively for val/test evaluation",
+    ),
 ):
-    """Generate high-fidelity synthetic Indian SMS dataset."""
-    from slm_sms.data.dataset import save_jsonl
+    """Generate production-diverse synthetic Indian SMS dataset and optionally blend real logs."""
+    from slm_sms.data.dataset import (
+        blend_real_and_synthetic_splits,
+        load_real_sms_records,
+        save_jsonl,
+    )
     from slm_sms.data.generator import IndianSMSGenerator
 
+    distribution = None
+    real_path: str | Path | None = real_data
     if config is not None:
-        ds_cfg = load_yaml_config(config).get("dataset", {})
+        raw_cfg = load_yaml_config(config)
+        ds_cfg = raw_cfg.get("dataset", {})
+        distribution = raw_cfg.get("distribution") or None
         samples = int(ds_cfg.get("samples", samples))
         output_dir = Path(ds_cfg.get("output_dir", output_dir))
         val_split = float(ds_cfg.get("val_split", val_split))
         test_split = float(ds_cfg.get("test_split", test_split))
         seed = int(ds_cfg.get("seed", seed))
+        holdout_templates = bool(ds_cfg.get("holdout_eval_templates", holdout_templates))
+        if real_path is None:
+            real_path = ds_cfg.get("real_data_path")
 
     console.print(f"[bold green]Generating {samples} Indian SMS samples...[/bold green]")
-    generator = IndianSMSGenerator(seed=seed)
+    generator = IndianSMSGenerator(seed=seed, distribution=distribution)
     splits = generator.generate_dataset(
-        n_samples=samples, val_split=val_split, test_split=test_split
+        n_samples=samples,
+        val_split=val_split,
+        test_split=test_split,
+        holdout_eval_templates=holdout_templates,
     )
+
+    if real_path:
+        real_records = load_real_sms_records(real_path)
+        console.print(
+            f"[bold cyan]Blending {len(real_records)} real SMS records from {real_path}[/bold cyan]"
+        )
+        splits = blend_real_and_synthetic_splits(
+            real_records=real_records,
+            synthetic_splits=splits,
+            val_split=val_split,
+            test_split=test_split,
+            seed=seed,
+        )
 
     train_path = save_jsonl(splits["train"], output_dir / "train.jsonl")
     val_path = save_jsonl(splits["validation"], output_dir / "val.jsonl")
@@ -83,7 +120,7 @@ def train_cli(
         Path("./data"), "--data-dir", "-d", help="Directory with train.jsonl & val.jsonl"
     ),
     output_dir: Path = typer.Option(
-        Path("./output/qwen-sms-lora"), "--output-dir", "-o", help="Adapter save directory"
+        Path("./output/qwen-sms-qlora"), "--output-dir", "-o", help="Adapter save directory"
     ),
     epochs: int = typer.Option(1, "--epochs", "-e", help="Number of training epochs"),
     batch_size: int = typer.Option(1, "--batch-size", "-b", help="Per-device train batch size"),
@@ -153,13 +190,15 @@ def train_cli(
     lora_alpha = 32
     lora_dropout = 0.05
     lora_target_modules: list[str] | str | None = None
-    max_length = 256
+    max_length = 512
     warmup_ratio = 0.05
     logging_steps = 10
     eval_steps = 50
     save_total_limit = 2
     eval_batch_size: int | None = None
     gradient_checkpointing: bool | None = None
+    completion_only_loss = True
+    load_best_model_at_end = False
     resolved_model_id = model_id
     init_adapter_path: str | Path | None = init_adapter
     resume_ckpt: str | bool | None = resume_from_checkpoint
@@ -192,6 +231,8 @@ def train_cli(
         max_length = int(t_cfg.get("max_length", max_length))
         warmup_ratio = float(t_cfg.get("warmup_ratio", warmup_ratio))
         gradient_checkpointing = t_cfg.get("gradient_checkpointing")
+        completion_only_loss = bool(t_cfg.get("completion_only_loss", completion_only_loss))
+        load_best_model_at_end = bool(t_cfg.get("load_best_model_at_end", load_best_model_at_end))
         logging_steps = int(t_cfg.get("logging_steps", logging_steps))
         eval_steps = t_cfg.get("eval_steps", eval_steps)
         save_total_limit = int(t_cfg.get("save_total_limit", save_total_limit))
@@ -248,6 +289,8 @@ def train_cli(
         eval_steps=eval_steps,
         save_total_limit=save_total_limit,
         gradient_checkpointing=gradient_checkpointing,
+        completion_only_loss=completion_only_loss,
+        load_best_model_at_end=load_best_model_at_end,
         resume_from_checkpoint=resume_ckpt,
     )
     console.print(f"[bold green]Training complete! Metrics: {metrics}[/bold green]")
@@ -284,7 +327,13 @@ def evaluate_cli(
     adapter_path: str | None = typer.Option(
         None, "--adapter-path", "-a", help="Path to LoRA adapter"
     ),
-    max_samples: int = typer.Option(50, "--max-samples", help="Max evaluation samples"),
+    max_samples: int = typer.Option(100, "--max-samples", help="Max evaluation samples"),
+    batch_size: int | None = typer.Option(
+        None,
+        "--batch-size",
+        "-b",
+        help="Micro-batch size (default: auto — 2 on MPS, 8 on CUDA/CPU)",
+    ),
 ):
     """Benchmark extraction accuracy and JSON validity on test dataset."""
     from slm_sms.data.dataset import load_jsonl
@@ -294,17 +343,12 @@ def evaluate_cli(
     records = load_jsonl(test_file)[:max_samples]
     engine = SMSExtractorEngine(model_id_or_path=model_id, adapter_path=adapter_path)
 
-    predictions = []
-    ground_truths = []
+    ground_truths = [json.loads(rec["messages"][2]["content"]) for rec in records]
+    texts = [rec["messages"][1]["content"] for rec in records]
 
     with console.status(f"[bold blue]Evaluating {len(records)} test samples..."):
-        for rec in records:
-            sms_text = rec["messages"][1]["content"]
-            gt_json = rec["messages"][2]["content"]
-            result = engine.extract(sms_text)
-            # Serialize extracted entity back to JSON string for metrics comparison
-            predictions.append(json.dumps(result["entity"]))
-            ground_truths.append(json.loads(gt_json))
+        results = engine.extract_batch(texts, batch_size=batch_size)
+        predictions = [json.dumps(result["entity"]) for result in results]
 
     report = compute_extraction_metrics(predictions, ground_truths)
     table = Table(title="Extraction Benchmark Report")
@@ -313,6 +357,8 @@ def evaluate_cli(
 
     for k, v in report.to_dict().items():
         table.add_row(k, str(v))
+    if report.per_type_accuracy:
+        table.add_row("per_type_accuracy", json.dumps(report.per_type_accuracy))
 
     console.print(table)
 
@@ -341,7 +387,7 @@ def serve_cli(
 @app.command("runs")
 def list_runs_cli(
     output_dir: Path = typer.Option(
-        Path("./output/qwen-sms-lora"), "--output-dir", "-o", help="Model output directory"
+        Path("./output/qwen-sms-qlora"), "--output-dir", "-o", help="Model output directory"
     ),
 ):
     """List versioned training runs, descriptions, metrics, and latest pointer."""

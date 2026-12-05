@@ -54,6 +54,74 @@ from typing import Any
 
 import yaml
 
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
+def to_relative_path(path: str | Path | None, base_dir: str | Path | None = None) -> str | None:
+    """Convert workspace paths to clean POSIX relative strings without local host prefixes.
+
+    Paths outside the repository (e.g., pytest ``tmp_path`` or external mount points)
+    are preserved as given.
+    """
+    if path is None:
+        return None
+    raw = str(path).strip()
+    if not raw:
+        return None
+
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+        roots = (
+            [Path(base_dir).resolve()]
+            if base_dir is not None
+            else [Path.cwd().resolve(), PROJECT_ROOT]
+        )
+        for root in roots:
+            if resolved == root:
+                return "."
+            if resolved.is_relative_to(root):
+                return resolved.relative_to(root).as_posix()
+        return raw
+
+    try:
+        resolved = candidate.resolve()
+        roots = (
+            [Path(base_dir).resolve()]
+            if base_dir is not None
+            else [PROJECT_ROOT, Path.cwd().resolve()]
+        )
+        for root in roots:
+            if resolved == root:
+                return "."
+            if resolved.is_relative_to(root):
+                return resolved.relative_to(root).as_posix()
+    except OSError:
+        pass
+    return Path(os.path.normpath(raw)).as_posix()
+
+
+def strip_repo_path_prefix(value: Any) -> Any:
+    """Recursively strip absolute workspace prefixes from strings in metadata structures."""
+    if isinstance(value, dict):
+        return {k: strip_repo_path_prefix(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [strip_repo_path_prefix(v) for v in value]
+    if isinstance(value, Path):
+        return to_relative_path(value) or str(value)
+    if isinstance(value, str):
+        roots = {PROJECT_ROOT.as_posix(), Path.cwd().resolve().as_posix()}
+        out = value
+        for root in roots:
+            prefix = f"{root.rstrip('/')}/"
+            if prefix in out:
+                out = out.replace(prefix, "")
+            elif out == root:
+                out = "."
+        return out
+    return value
+
+
 # Optional: load .env for local development (python-dotenv)
 try:
     from dotenv import load_dotenv

@@ -5,14 +5,16 @@ UV               ?= uv
 
 MODEL_ID         ?= Qwen/Qwen3.5-4B
 DATA_DIR         ?= ./data
-OUTPUT_DIR       ?= ./output/qwen-sms-lora
+OUTPUT_DIR       ?= ./output/qwen-sms-qlora
 MERGED_DIR       ?= ./models/qwen-sms-merged
 ADAPTER_PATH     ?=
 GEN_CONFIG       ?= config/generation_config.yaml
 TRAIN_CONFIG     ?= config/train_config.yaml
 
-SAMPLES          ?= 2500
-MAX_EVAL_SAMPLES ?= 50
+SAMPLES          ?= 2000
+MAX_EVAL_SAMPLES ?= 100
+REAL_DATA        ?=
+EVAL_BATCH_SIZE  ?=
 PORT             ?= 8000
 OTEL_ENDPOINT    ?= http://localhost:4318
 RUN_DESC         ?=
@@ -53,11 +55,11 @@ check-hw: ## Verify Python, PyTorch, Transformers, CUDA, and MPS availability
 # Data, Fine-Tuning & Evaluation
 # ---------------------------------------------------------------------------
 
-generate-data: ## Generate synthetic SMS splits (override SAMPLES=5000 DATA_DIR=./data)
-	$(PYTHON) scripts/generate_data.py --samples $(SAMPLES) --output_dir $(DATA_DIR)
+generate-data: ## Generate SMS splits (override SAMPLES=2000 REAL_DATA=path/to/real.jsonl DATA_DIR=./data)
+	$(PYTHON) scripts/generate_data.py --samples $(SAMPLES) --output_dir $(DATA_DIR) $(if $(REAL_DATA),--real_data_path $(REAL_DATA),)
 
 generate-data-config: ## Generate synthetic SMS splits from GEN_CONFIG YAML
-	$(PYTHON) scripts/generate_data.py --config $(GEN_CONFIG)
+	$(PYTHON) scripts/generate_data.py --config $(GEN_CONFIG) $(if $(REAL_DATA),--real_data_path $(REAL_DATA),)
 
 train: train-model ## Alias for train-model
 
@@ -71,7 +73,7 @@ list-runs: ## List versioned training runs, descriptions, losses, and latest poi
 	$(PYTHON) -m slm_sms.cli runs --output-dir $(OUTPUT_DIR)
 
 evaluate: ## Evaluate extraction accuracy on test split (optional ADAPTER_PATH=...)
-	$(PYTHON) scripts/evaluate.py --test_file $(DATA_DIR)/test.jsonl --model_id $(MODEL_ID) --max_samples $(MAX_EVAL_SAMPLES) $(if $(ADAPTER_PATH),--adapter_path $(ADAPTER_PATH),)
+	$(PYTHON) scripts/evaluate.py --test_file $(DATA_DIR)/test.jsonl --model_id $(MODEL_ID) --max_samples $(MAX_EVAL_SAMPLES) $(if $(EVAL_BATCH_SIZE),--batch_size $(EVAL_BATCH_SIZE),) $(if $(ADAPTER_PATH),--adapter_path $(ADAPTER_PATH),)
 
 infer: ## Extract entities from single SMS (override SMS="..." ADAPTER_PATH=...)
 	$(PYTHON) scripts/inference.py --text "$(SMS)" --model_id $(MODEL_ID) $(if $(ADAPTER_PATH),--adapter_path $(ADAPTER_PATH),)

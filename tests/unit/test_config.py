@@ -13,8 +13,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 def test_load_generation_yaml_config():
     cfg = load_yaml_config(PROJECT_ROOT / "config" / "generation_config.yaml")
-    assert cfg["dataset"]["samples"] == 2500
+    assert cfg["dataset"]["samples"] == 2000
     assert cfg["dataset"]["seed"] == 42
+    assert cfg["dataset"]["holdout_eval_templates"] is True
+    assert "info_ratio" in cfg["distribution"]
 
 
 def test_load_train_yaml_config():
@@ -26,8 +28,12 @@ def test_load_train_yaml_config():
     assert cfg["qlora"]["double_quant"] is True
     assert cfg["lora"]["r"] == 16
     assert cfg["lora"]["target_modules"] == "all-linear"
-    assert cfg["training"]["num_train_epochs"] >= 1
+    assert cfg["training"]["num_train_epochs"] == 2
+    assert cfg["training"]["max_length"] == 512
     assert cfg["training"]["gradient_checkpointing"] is True
+    assert cfg["training"]["output_dir"] == "./output/qwen-sms-qlora"
+    assert cfg["training"]["completion_only_loss"] is True
+    assert cfg["training"]["load_best_model_at_end"] is True
 
 
 def test_load_yaml_missing_file_raises(tmp_path: Path):
@@ -92,3 +98,25 @@ def test_settings_lora_and_qlora_env_modes(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("SLM_TUNING_MODE", "invalid")
     with pytest.raises(ValueError, match="Invalid SLM_TUNING_MODE"):
         _ = settings.tuning_mode
+
+
+def test_to_relative_path_and_strip_repo_prefix(tmp_path: Path):
+    """Workspace paths normalize to clean relative paths without leaking local roots."""
+    from slm_sms.core.config import PROJECT_ROOT, strip_repo_path_prefix, to_relative_path
+
+    abs_repo_out = PROJECT_ROOT / "output" / "qwen-sms-qlora" / "runs" / "r1"
+    assert to_relative_path(abs_repo_out) == "output/qwen-sms-qlora/runs/r1"
+    assert to_relative_path("./output/qwen-sms-qlora") == "output/qwen-sms-qlora"
+
+    # External tmp_path outside workspace stays untouched for isolated test fixtures
+    ext_path = tmp_path / "isolated_run"
+    assert to_relative_path(ext_path) == str(ext_path)
+
+    cleaned = strip_repo_path_prefix(
+        {
+            "output_dir": str(abs_repo_out),
+            "nested": [f"{PROJECT_ROOT}/output/qwen-sms-qlora/runs/r1/checkpoint-50"],
+        }
+    )
+    assert cleaned["output_dir"] == "output/qwen-sms-qlora/runs/r1"
+    assert cleaned["nested"][0] == "output/qwen-sms-qlora/runs/r1/checkpoint-50"

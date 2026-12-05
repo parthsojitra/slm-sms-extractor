@@ -99,3 +99,152 @@ def test_generator_different_seeds_differ():
     texts_a = [gen_a.generate_debit_sample()[0] for _ in range(10)]
     texts_b = [gen_b.generate_debit_sample()[0] for _ in range(10)]
     assert texts_a != texts_b
+
+
+def test_generator_labeled_fields_exist_in_sms_text():
+    """Every extracted label field must match content observable in the generated SMS."""
+    gen = IndianSMSGenerator(seed=42)
+    header_map = {bank["name"]: bank["headers"] for bank in gen.BANKS}
+
+    for _ in range(500):
+        sms_text, entity = gen.generate_single_sample()
+        for attr in ("account", "reference_id", "otp"):
+            val = getattr(entity, attr)
+            if val is not None:
+                assert str(val) in sms_text, f"{attr}={val!r} missing from {sms_text!r}"
+
+        if entity.date_time is not None:
+            assert all(part in sms_text for part in str(entity.date_time).split()), (
+                f"date_time={entity.date_time!r} missing from {sms_text!r}"
+            )
+
+        if entity.merchant is not None:
+            headers = header_map.get(entity.merchant, [])
+            assert entity.merchant in sms_text or any(h in sms_text for h in headers), (
+                f"merchant={entity.merchant!r} missing from {sms_text!r}"
+            )
+
+    # Full 2000-sample production dataset generation satisfies 2% floor with all 8 classes
+    splits = gen.generate_dataset(n_samples=2000, val_split=0.10, test_split=0.10)
+    assert len(splits["train"]) == 1600
+    assert len(splits["validation"]) == 200
+    assert len(splits["test"]) == 200
+
+    all_types = set()
+    split_texts = {}
+    for split_name, rows in splits.items():
+        texts = set()
+        for row in rows:
+            texts.add(row["messages"][1]["content"].strip().lower())
+            all_types.add(SMSEntity.from_raw_text(row["messages"][2]["content"]).type)
+        split_texts[split_name] = texts
+
+    assert {"debit", "credit", "refund", "otp", "bill", "info", "spam", "promo"} <= all_types
+    assert not (split_texts["train"] & split_texts["validation"])
+    assert not (split_texts["train"] & split_texts["test"])
+    assert not (split_texts["validation"] & split_texts["test"])
+
+
+def test_real_sms_ingestion_and_dedup_blending(tmp_path):
+    """Verify loading real CSV/JSONL annotations and deduplicated blending with synthetic data."""
+    import csv
+
+    from slm_sms.data.dataset import (
+        blend_real_and_synthetic_splits,
+        load_real_sms_records,
+        normalize_sms_for_dedup,
+    )
+
+    real_csv = tmp_path / "real_sms.csv"
+    real_rows = [
+        (
+            "HDFC Ac *4821 debited Rs 500 to VPA tea@ybl Ref 412345678901",
+            "debit",
+            "500",
+            "INR",
+            "tea@ybl",
+            "4821",
+            "412345678901",
+            "false",
+        ),
+        (
+            "Your UPI txn Rs.999 to zomato@hdfcbank failed Ref 412345678902",
+            "info",
+            "999",
+            "INR",
+            "zomato@hdfcbank",
+            "",
+            "412345678902",
+            "false",
+        ),
+        (
+            "Paytm KYC pending! Update via bit.ly/kyc99 to avoid block",
+            "spam",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "true",
+        ),
+        (
+            "481920 is your OTP for Rs 1200 spend at Swiggy on Card XX1122",
+            "otp",
+            "1200",
+            "INR",
+            "Swiggy",
+            "1122",
+            "",
+            "false",
+        ),
+        (
+            "Refund of Rs 299 credited to Card **1122 from Amazon India",
+            "refund",
+            "299",
+            "INR",
+            "Amazon India",
+            "1122",
+            "",
+            "false",
+        ),
+    ]
+    with open(real_csv, "w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                "sms_text",
+                "type",
+                "amount",
+                "currency",
+                "merchant",
+                "account",
+                "reference_id",
+                "spam",
+            ]
+        )
+        writer.writerows(real_rows)
+
+    real_records = load_real_sms_records(real_csv)
+    assert len(real_records) == 5
+
+    # Include a duplicate of real_rows[0] inside synthetic splits to confirm dedup removes leakage
+    synth = IndianSMSGenerator(seed=7).generate_dataset(
+        n_samples=40, val_split=0.15, test_split=0.10, min_class_fraction=0.0
+    )
+    synth["train"].append(real_records[0])
+
+    blended = blend_real_and_synthetic_splits(
+        real_records=real_records,
+        synthetic_splits=synth,
+        val_split=0.20,
+        test_split=0.20,
+        seed=42,
+    )
+    seen_across = {}
+    for split_name, items in blended.items():
+        for rec in items:
+            key = normalize_sms_for_dedup(rec["messages"][1]["content"])
+            assert key not in seen_across, (
+                f"Duplicate SMS leaked across {seen_across[key]} and {split_name}"
+            )
+            seen_across[key] = split_name

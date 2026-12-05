@@ -43,7 +43,7 @@ flowchart TD
         D["Base Model: Qwen/Qwen3.5-4B"] --> E["LoRA Adapter Injection (all-linear: attention + GatedDeltaNet + MLP)"]
         C --> F["TRL SFTTrainer"]
         E --> F
-        F --> G["LoRA Weights (output/qwen-sms-lora)"]
+        F --> G["LoRA Weights (output/qwen-sms-qlora)"]
     end
 
     subgraph ProductionServing ["Production Inference & API"]
@@ -292,7 +292,7 @@ uv run slm-sms train \
   --model-id "Qwen/Qwen3.5-4B" \
   --mode qlora \
   --data-dir ./data \
-  --output-dir ./output/qwen-sms-lora \
+  --output-dir ./output/qwen-sms-qlora \
   --epochs 3 \
   --batch-size 1 \
   --grad-accum 16 \
@@ -306,7 +306,7 @@ uv run slm-sms train --config config/train_config.yaml --mode qlora
 make train MODEL_ID=Qwen/Qwen3.5-4B TUNING_MODE=qlora RUN_DESC="Qwen3.5-4B 4-bit QLoRA"
 make train-qlora RUN_DESC="4-bit QLoRA run"
 
-# Or via standalone script (writes to output/qwen-sms-lora/runs/<timestamp>/ and updates latest symlink)
+# Or via standalone script (writes to output/qwen-sms-qlora/runs/<timestamp>/ and updates latest symlink)
 uv run python scripts/train.py --config config/train_config.yaml --description "Added 2500 samples with lakh formatting"
 
 # List all saved versions, descriptions, losses, and git commits
@@ -314,16 +314,16 @@ uv run slm-sms runs   # or: make list-runs
 
 # Warm-start a new versioned run from a previously trained LoRA adapter (fresh optimizer)
 uv run slm-sms train --config config/train_config.yaml \
-  --init-adapter ./output/qwen-sms-lora/latest \
+  --init-adapter ./output/qwen-sms-qlora/latest \
   --description "Continue fine-tuning on expanded corpus"
 
 # Or resume exact mid-run optimizer + scheduler + step state from a checkpoint-* directory
 uv run slm-sms train --config config/train_config.yaml \
-  --resume-from-checkpoint ./output/qwen-sms-lora/runs/<timestamp>/checkpoint-100 \
+  --resume-from-checkpoint ./output/qwen-sms-qlora/runs/<timestamp>/checkpoint-100 \
   --epochs 2
 ```
 
-Each training run creates an immutable directory at `output/qwen-sms-lora/runs/<timestamp>/` (including `run_metadata.json` with your `--description`, git commit/branch, dataset counts, LoRA/training params, and metrics) and updates the relative symlink `output/qwen-sms-lora/latest` upon completion. `SMSExtractorEngine` and `scripts/export_merged_model.py` automatically resolve `./output/qwen-sms-lora` to `latest` (or you can pin a specific `./output/qwen-sms-lora/runs/<timestamp>` directory). Pass `--no-versioned` to write directly to `--output-dir`.
+Each training run creates an immutable directory at `output/qwen-sms-qlora/runs/<timestamp>/` (including `run_metadata.json` with your `--description`, git commit/branch, dataset counts, LoRA/training params, and metrics) and updates the relative symlink `output/qwen-sms-qlora/latest` upon completion. `SMSExtractorEngine` and `scripts/export_merged_model.py` automatically resolve `./output/qwen-sms-qlora` to `latest` (or you can pin a specific `./output/qwen-sms-qlora/runs/<timestamp>` directory). Pass `--no-versioned` to write directly to `--output-dir`.
 
 ---
 
@@ -333,10 +333,10 @@ Evaluate predictions against `./data/test.jsonl` using [`src/slm_sms/training/me
 
 ```bash
 # Via CLI
-uv run slm-sms evaluate --test-file ./data/test.jsonl --adapter-path ./output/qwen-sms-lora --max-samples 50
+uv run slm-sms evaluate --test-file ./data/test.jsonl --adapter-path ./output/qwen-sms-qlora --max-samples 50
 
 # Or via standalone script
-uv run python scripts/evaluate.py --test_file ./data/test.jsonl --adapter_path ./output/qwen-sms-lora --max_samples 50
+uv run python scripts/evaluate.py --test_file ./data/test.jsonl --adapter_path ./output/qwen-sms-qlora --max_samples 50
 ```
 
 `ExtractionMetricsReport.to_dict()` computes and reports:
@@ -380,14 +380,14 @@ uv run python scripts/inference.py --text "489201 is your secret OTP for transac
 **Production (Gunicorn + `UvicornWorker`):**
 ```bash
 SLM_MODEL_ID="Qwen/Qwen3.5-4B" \
-SLM_ADAPTER_PATH="./output/qwen-sms-lora" \
+SLM_ADAPTER_PATH="./output/qwen-sms-qlora" \
 uv run gunicorn slm_sms.inference.server:app -c gunicorn.conf.py
 ```
 
 **Development / CLI:**
 ```bash
 # Via unified CLI
-uv run slm-sms serve --port 8000 --model-id "Qwen/Qwen3.5-4B" --adapter-path ./output/qwen-sms-lora
+uv run slm-sms serve --port 8000 --model-id "Qwen/Qwen3.5-4B" --adapter-path ./output/qwen-sms-qlora
 
 # Or via script with auto-reload & .env loading
 uv run python scripts/serve.py --reload
@@ -494,7 +494,7 @@ Merge a trained LoRA adapter back into the base weights for standalone deploymen
 ```bash
 uv run python scripts/export_merged_model.py \
   --base_model "Qwen/Qwen3.5-4B" \
-  --adapter_path ./output/qwen-sms-lora \
+  --adapter_path ./output/qwen-sms-qlora \
   --output_dir ./models/qwen-sms-merged
 ```
 

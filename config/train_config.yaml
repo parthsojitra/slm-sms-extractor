@@ -28,22 +28,24 @@ lora:
   target_modules: "all-linear"
 
 training:
-  num_train_epochs: 1
+  num_train_epochs: 2
   per_device_train_batch_size: 1
   per_device_eval_batch_size: 1
   gradient_accumulation_steps: 16
   learning_rate: 2.0e-4
   warmup_ratio: 0.05
   weight_decay: 0.01
-  max_length: 256
+  max_length: 512
   gradient_checkpointing: true
+  completion_only_loss: true
+  load_best_model_at_end: true
   logging_steps: 10
   eval_steps: 50
   save_total_limit: 2
-  output_dir: "./output/qwen-sms-lora"
+  output_dir: "./output/qwen-sms-qlora"
   versioned: true
-  description: "Baseline Qwen3.5-4B 4-bit QLoRA run on Indian SMS corpus"
-  # Warm-start new version from an existing LoRA adapter (e.g. "./output/qwen-sms-lora/latest")
+  description: "Production-tuned Qwen3.5-4B 4-bit QLoRA run on diverse Indian SMS corpus"
+  # Warm-start new version from an existing LoRA adapter (e.g. "./output/qwen-sms-qlora/latest")
   init_adapter_path: null
-  # Exact mid-run resume from a trainer checkpoint dir (e.g. "./output/qwen-sms-lora/checkpoint-125")
+  # Exact mid-run resume from a trainer checkpoint dir (e.g. "./output/qwen-sms-qlora/checkpoint-125")
   resume_from_checkpoint: null

@@ -24,13 +24,13 @@ def main():
     )
     parser.add_argument("--data_dir", type=str, default="./data", help="Data directory")
     parser.add_argument(
-        "--output_dir", type=str, default="./output/qwen-sms-lora", help="Output directory"
+        "--output_dir", type=str, default="./output/qwen-sms-qlora", help="Output directory"
     )
     parser.add_argument("--epochs", type=int, default=1, help="Training epochs")
     parser.add_argument("--batch_size", type=int, default=1, help="Batch size")
     parser.add_argument("--grad_accum", type=int, default=16, help="Gradient accumulation steps")
     parser.add_argument("--lr", type=float, default=2e-4, help="Learning rate")
-    parser.add_argument("--max_length", type=int, default=256, help="Max sequence length")
+    parser.add_argument("--max_length", type=int, default=512, help="Max sequence length")
     parser.add_argument("--lora_r", type=int, default=16, help="LoRA rank")
     parser.add_argument("--lora_alpha", type=int, default=32, help="LoRA alpha")
     parser.add_argument(
@@ -112,6 +112,8 @@ def main():
     eval_steps = 50
     save_total_limit = 2
     gradient_checkpointing = None
+    completion_only_loss = True
+    load_best_model_at_end = False
     versioned = not args.no_versioned
     description = args.description
     resolved_model_id = args.model_id
@@ -150,6 +152,8 @@ def main():
         eval_steps = t_cfg.get("eval_steps", eval_steps)
         save_total_limit = int(t_cfg.get("save_total_limit", save_total_limit))
         gradient_checkpointing = t_cfg.get("gradient_checkpointing")
+        completion_only_loss = bool(t_cfg.get("completion_only_loss", completion_only_loss))
+        load_best_model_at_end = bool(t_cfg.get("load_best_model_at_end", load_best_model_at_end))
 
     resolved_model_id = str(resolved_model_id or settings.model_id)
 
@@ -203,6 +207,8 @@ def main():
         eval_steps=eval_steps,
         save_total_limit=save_total_limit,
         gradient_checkpointing=gradient_checkpointing,
+        completion_only_loss=completion_only_loss,
+        load_best_model_at_end=load_best_model_at_end,
         resume_from_checkpoint=resume_from_checkpoint,
     )
     print(f"Training finished successfully! Metrics: {metrics}")

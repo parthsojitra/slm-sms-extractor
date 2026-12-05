@@ -12,11 +12,16 @@ from opentelemetry.trace import Status, StatusCode
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer
 
-from slm_sms.core.config import settings
+from slm_sms.core.config import settings, to_relative_path
 from slm_sms.core.logging import get_logger
 from slm_sms.core.telemetry import get_metrics, get_tracer
 from slm_sms.data.schema import SMSEntity
-from slm_sms.models.model_loader import get_device_and_dtype, resolve_adapter_path
+from slm_sms.models.model_loader import (
+    clear_device_cache,
+    get_device_and_dtype,
+    load_model,
+    resolve_adapter_path,
+)
 
 logger = get_logger(__name__)
 
@@ -41,18 +46,26 @@ class SMSExtractorEngine:
         top_p: float = 0.95,
         model_revision: str | None = _DEFAULT_REVISION,
         enable_thinking: bool = False,
+        use_4bit: bool = False,
+        default_batch_size: int | None = None,
     ):
-        self.model_id_or_path = model_id_or_path
+        self.model_id_or_path = (
+            to_relative_path(model_id_or_path)
+            if Path(model_id_or_path).exists()
+            else model_id_or_path
+        ) or model_id_or_path
         self.adapter_path = resolve_adapter_path(adapter_path)
         self.max_new_tokens = max_new_tokens
         self.temperature = temperature
         self.top_p = top_p
         self.model_revision = model_revision
         self.enable_thinking = enable_thinking
+        self.use_4bit = use_4bit
 
         detected_dev, detected_dtype, _ = get_device_and_dtype()
         self.device = torch.device(device) if device else detected_dev
         self.dtype = torch_dtype or detected_dtype
+        self.default_batch_size = default_batch_size or (2 if self.device.type == "mps" else 8)
 
         self.tokenizer: PreTrainedTokenizer | None = None
         self.model: PreTrainedModel | PeftModel | None = None
@@ -86,13 +99,21 @@ class SMSExtractorEngine:
                 if self.tokenizer.pad_token is None:
                     self.tokenizer.pad_token = self.tokenizer.eos_token
 
-                base_model = AutoModelForCausalLM.from_pretrained(
-                    self.model_id_or_path,
-                    torch_dtype=self.dtype,
-                    trust_remote_code=True,
-                    low_cpu_mem_usage=True,
-                    revision=self.model_revision,
-                )
+                if getattr(self, "use_4bit", False):
+                    base_model = load_model(
+                        model_id=self.model_id_or_path,
+                        use_4bit=True,
+                        torch_dtype=self.dtype,
+                        revision=self.model_revision,
+                    )
+                else:
+                    base_model = AutoModelForCausalLM.from_pretrained(
+                        self.model_id_or_path,
+                        torch_dtype=self.dtype,
+                        trust_remote_code=True,
+                        low_cpu_mem_usage=True,
+                        revision=self.model_revision,
+                    )
 
                 if self.adapter_path and Path(self.adapter_path).exists():
                     logger.info("Loading LoRA adapter", extra={"adapter_path": self.adapter_path})
@@ -100,7 +121,8 @@ class SMSExtractorEngine:
                 else:
                     self.model = base_model
 
-                self.model.to(self.device)
+                if not getattr(self, "use_4bit", False):
+                    self.model.to(self.device)
                 self.model.eval()
                 span.set_attribute("slm.model.loaded", True)
                 logger.info(
@@ -116,6 +138,26 @@ class SMSExtractorEngine:
                 )
                 self.model = None
                 self.tokenizer = None
+
+    def release(self) -> None:
+        """Unload model/tokenizer references and release device allocator caches."""
+        self.model = None
+        self.tokenizer = None
+        clear_device_cache()
+
+    @staticmethod
+    def _is_oom_error(exc: Exception) -> bool:
+        oom_cls = getattr(torch, "OutOfMemoryError", None)
+        if oom_cls is not None and isinstance(exc, oom_cls):
+            return True
+        return "out of memory" in str(exc).lower()
+
+    def _empty_active_device_cache(self) -> None:
+        dev_type = getattr(getattr(self, "device", None), "type", "cpu")
+        if dev_type == "mps" and torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        elif dev_type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # ------------------------------------------------------------------
     # Prompt helpers
@@ -150,38 +192,102 @@ class SMSExtractorEngine:
     # ------------------------------------------------------------------
 
     def _fallback_regex_extraction(self, text: str) -> SMSEntity:
-        """Resilient rule-based fallback if model output is malformed or empty."""
+        """Resilient rule-based fallback for real Indian SMS if model output fails."""
         lower = text.lower()
+
+        spam_markers = [
+            "win real cash",
+            "pre-approved",
+            "click bit.ly",
+            "guaranteed return",
+            "bit.ly/",
+            "tinyurl.com/",
+            "wa.me/",
+            "t.me/",
+            "update kyc",
+            "kyc pending",
+            "pending kyc",
+            "will be blocked",
+            "account suspended",
+            "disconnected tonight",
+            "claim your prize",
+            "lottery",
+            "customs fee",
+        ]
+        info_markers = [
+            "failed",
+            "declined",
+            "unsuccessful",
+            "could not be processed",
+            "pre-debit",
+            "upcoming mandate",
+            "e-mandate",
+            "autopay reminder",
+            "will be debited",
+            "limit enhanced",
+            "balance enquiry",
+            "available balance",
+            "cheque no",
+            "kyc verified",
+        ]
 
         sms_type = "info"
         is_spam = False
-        if any(
-            w in lower
-            for w in ["win real cash", "pre-approved", "click bit.ly", "guaranteed return"]
-        ):
+        if any(w in lower for w in spam_markers):
             sms_type = "spam"
             is_spam = True
-        elif "otp" in lower or "verification code" in lower:
+        elif (
+            "otp" in lower
+            or "verification code" in lower
+            or "one time password" in lower
+            or "one-time password" in lower
+        ):
             sms_type = "otp"
-        elif "debited" in lower or "spent" in lower or "paid" in lower or "wdl" in lower:
+        elif any(w in lower for w in info_markers):
+            sms_type = "info"
+        elif "refund" in lower or "reversed" in lower or "cashback credited" in lower:
+            sms_type = "refund" if "refund" in lower or "reversed" in lower else "credit"
+        elif any(w in lower for w in ("debited", "spent", "paid", "wdl", "withdrawn", "charged")):
             sms_type = "debit"
-        elif "credited" in lower or "salary" in lower or "cashback" in lower:
+        elif any(w in lower for w in ("credited", "salary", "cashback", "received", "deposited")):
             sms_type = "credit"
-        elif "refund" in lower:
-            sms_type = "refund"
-        elif "bill" in lower or "due date" in lower:
+        elif any(w in lower for w in ("bill", "due date", "statement", "min due")):
             sms_type = "bill"
 
-        amt_match = re.search(r"(?:rs\.?|inr|₹)\s*([\d,]+(?:\.\d{1,2})?)", text, re.IGNORECASE)
+        amt_match = re.search(
+            r"(?:(rs\.?|inr|₹|usd|eur|gbp|aed|sgd)\s*([\d,]+(?:\.\d{1,2})?))|(?:([\d,]+(?:\.\d{1,2})?)\s*/-)",
+            text,
+            re.IGNORECASE,
+        )
         amount = None
+        currency = None
         if amt_match:
+            raw_curr = amt_match.group(1) or "INR"
+            raw_num = amt_match.group(2) or amt_match.group(3)
             try:
-                amount = float(amt_match.group(1).replace(",", ""))
-            except ValueError:
-                pass
+                amount = float(raw_num.replace(",", ""))
+                currency = (
+                    "INR"
+                    if raw_curr.lower().rstrip(".") in ("rs", "inr", "₹")
+                    else raw_curr.upper()
+                )
+            except (ValueError, AttributeError):
+                amount = None
+                currency = None
 
-        acc_match = re.search(r"(?:\*{2,}|\.{2,}|xx|ending\s+)(\d{3,6})", text, re.IGNORECASE)
+        acc_match = re.search(
+            r"(?:a/?c\s*(?:no\.?)?\s*(?:ending(?:\s+with)?\s+|[*xX.]+)?|(?:card|acct|ac)\s*(?:no\.?)?\s*(?:ending(?:\s+with)?\s+|[*xX.]+)?|[*]{2,}|\.{2,}|x{1,4}|ending(?:\s+with)?\s+)(\d{3,6})\b",
+            text,
+            re.IGNORECASE,
+        )
         account = acc_match.group(1) if acc_match else None
+
+        ref_match = re.search(
+            r"(?:upi\s*ref(?:\s*no\.?)?|utr|ref(?:erence)?(?:\s*no\.?|\s*id)?|txnid|order\s*#?)\s*[:#-]?\s*([A-Za-z0-9]{6,20})",
+            text,
+            re.IGNORECASE,
+        )
+        reference_id = ref_match.group(1) if ref_match else None
 
         otp_match = re.search(
             r"\b(\d{4,8})\b\s+is\s+(?:(?:your|the|a)\s+)?(?:secret\s+|one[-\s]time\s+)?(?:otp|password|code|verification)",
@@ -199,8 +305,9 @@ class SMSExtractorEngine:
         return SMSEntity(
             type=sms_type,
             amount=amount,
-            currency="INR" if amount else None,
+            currency=currency,
             account=account,
+            reference_id=reference_id,
             otp=otp,
             spam=is_spam,
         )
@@ -266,7 +373,7 @@ class SMSExtractorEngine:
                 gen_span.set_attribute("gen_ai.request.max_tokens", self.max_new_tokens)
                 gen_span.set_attribute("gen_ai.usage.input_tokens", input_len)
 
-                with torch.no_grad():
+                with torch.inference_mode():
                     outputs = self.model.generate(
                         **inputs,
                         max_new_tokens=self.max_new_tokens,
@@ -280,11 +387,14 @@ class SMSExtractorEngine:
                 gen_tokens = outputs[0][input_len:]
                 output_len = int(gen_tokens.shape[0])
                 gen_span.set_attribute("gen_ai.usage.output_tokens", output_len)
+                raw_response = self.tokenizer.decode(gen_tokens, skip_special_tokens=True).strip()
+
+            del inputs, outputs, gen_tokens
+            self._empty_active_device_cache()
 
             otel_metrics.input_tokens_total.add(input_len, attributes={"operation": "single"})
             otel_metrics.output_tokens_total.add(output_len, attributes={"operation": "single"})
 
-            raw_response = self.tokenizer.decode(gen_tokens, skip_special_tokens=True).strip()
             latency_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
             fallback_used = False
@@ -333,11 +443,54 @@ class SMSExtractorEngine:
     # Batch inference — native GPU batching
     # ------------------------------------------------------------------
 
-    def extract_batch(self, sms_texts: list[str]) -> list[dict[str, Any]]:
-        """Extract entities from multiple SMS texts using native GPU batching.
+    def _run_batch_generate(self, chunk_texts: list[str]) -> tuple[list[str], int, int]:
+        """Run one micro-batch forward pass and decode generated completions."""
+        assert self.tokenizer is not None and self.model is not None
+        prompts = [self.format_prompt(self.build_prompt_messages(t)) for t in chunk_texts]
 
-        When the model is unavailable, falls back to per-item regex extraction.
-        This is a **synchronous, blocking** call — offload via ``run_in_executor_with_context``.
+        original_padding_side = self.tokenizer.padding_side
+        self.tokenizer.padding_side = "left"
+        inputs = self.tokenizer(
+            prompts,
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+            max_length=512,
+        ).to(self.device)
+        self.tokenizer.padding_side = original_padding_side
+
+        prompt_width = int(inputs.input_ids.shape[1])
+        chunk_input_tokens = int(inputs.attention_mask.sum().item())
+
+        with torch.inference_mode():
+            outputs = self.model.generate(
+                **inputs,
+                max_new_tokens=self.max_new_tokens,
+                temperature=self.temperature if self.temperature > 0 else None,
+                do_sample=self.temperature > 0,
+                top_p=self.top_p if self.temperature > 0 else None,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self.tokenizer.eos_token_id,
+            )
+
+        chunk_output_tokens = int(sum(max(0, len(seq) - prompt_width) for seq in outputs))
+        raw_responses = [
+            self.tokenizer.decode(seq[prompt_width:], skip_special_tokens=True).strip()
+            for seq in outputs
+        ]
+        del inputs, outputs
+        self._empty_active_device_cache()
+        return raw_responses, chunk_input_tokens, chunk_output_tokens
+
+    def extract_batch(
+        self,
+        sms_texts: list[str],
+        batch_size: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Extract entities from multiple SMS texts using memory-safe micro-batching.
+
+        Automatically chunks prompts (default 2 on MPS, 8 on CUDA/CPU) and falls back
+        to sequential single-item generation if an out-of-memory condition occurs.
         """
         if not sms_texts:
             return []
@@ -386,40 +539,40 @@ class SMSExtractorEngine:
                 )
                 return results
 
-            prompts = [self.format_prompt(self.build_prompt_messages(t)) for t in sms_texts]
+            dev_type = getattr(getattr(self, "device", None), "type", "cpu")
+            default_bs = getattr(self, "default_batch_size", 2 if dev_type == "mps" else 8)
+            chunk_size = max(1, batch_size if batch_size is not None else default_bs)
 
-            original_padding_side = self.tokenizer.padding_side
-            self.tokenizer.padding_side = "left"
-            inputs = self.tokenizer(
-                prompts,
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-                max_length=512,
-            ).to(self.device)
-            self.tokenizer.padding_side = original_padding_side
-
-            prompt_width = int(inputs.input_ids.shape[1])
-            input_lens = inputs.attention_mask.sum(dim=1).tolist()
-            total_input_tokens = int(sum(input_lens))
+            raw_responses: list[str] = []
+            total_input_tokens = 0
+            total_output_tokens = 0
 
             with tracer.start_as_current_span("slm.llm.generate_batch") as gen_span:
                 gen_span.set_attribute("gen_ai.request.model", model_id)
                 gen_span.set_attribute("gen_ai.request.max_tokens", self.max_new_tokens)
+
+                for start_idx in range(0, batch_len, chunk_size):
+                    chunk = sms_texts[start_idx : start_idx + chunk_size]
+                    try:
+                        chunk_resps, in_toks, out_toks = self._run_batch_generate(chunk)
+                        raw_responses.extend(chunk_resps)
+                        total_input_tokens += in_toks
+                        total_output_tokens += out_toks
+                    except Exception as exc:
+                        if not (self._is_oom_error(exc) and len(chunk) > 1):
+                            raise
+                        logger.warning(
+                            "Batch chunk hit device OOM — retrying sequentially",
+                            extra={"chunk_size": len(chunk)},
+                        )
+                        clear_device_cache()
+                        for item in chunk:
+                            item_resps, in_toks, out_toks = self._run_batch_generate([item])
+                            raw_responses.extend(item_resps)
+                            total_input_tokens += in_toks
+                            total_output_tokens += out_toks
+
                 gen_span.set_attribute("gen_ai.usage.input_tokens", total_input_tokens)
-
-                with torch.no_grad():
-                    outputs = self.model.generate(
-                        **inputs,
-                        max_new_tokens=self.max_new_tokens,
-                        temperature=self.temperature if self.temperature > 0 else None,
-                        do_sample=self.temperature > 0,
-                        top_p=self.top_p if self.temperature > 0 else None,
-                        pad_token_id=self.tokenizer.pad_token_id,
-                        eos_token_id=self.tokenizer.eos_token_id,
-                    )
-
-                total_output_tokens = int(sum(max(0, len(seq) - prompt_width) for seq in outputs))
                 gen_span.set_attribute("gen_ai.usage.output_tokens", total_output_tokens)
 
             otel_metrics.input_tokens_total.add(
@@ -434,10 +587,7 @@ class SMSExtractorEngine:
 
             results = []
             fallback_count = 0
-            for i, (output_seq, orig_text) in enumerate(zip(outputs, sms_texts)):
-                gen_tokens = output_seq[prompt_width:]
-                raw_response = self.tokenizer.decode(gen_tokens, skip_special_tokens=True).strip()
-
+            for i, (raw_response, orig_text) in enumerate(zip(raw_responses, sms_texts)):
                 fallback_used = False
                 try:
                     entity = SMSEntity.from_raw_text(raw_response)

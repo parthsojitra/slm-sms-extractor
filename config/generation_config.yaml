@@ -1,16 +1,20 @@
-# Data generation configuration for Indian SMS synthetic corpus
+# Data generation configuration for Indian SMS corpus (synthetic + optional real logs)
 dataset:
-  samples: 2500
-  val_split: 0.15
-  test_split: 0.05
+  samples: 2000
+  val_split: 0.10
+  test_split: 0.10
   seed: 42
   output_dir: "./data"
+  holdout_eval_templates: true
+  # Optional path to anonymized real labeled SMS (.jsonl/.json/.csv) to blend into splits
+  real_data_path: null
 
 distribution:
-  debit_ratio: 0.50
-  credit_refund_ratio: 0.20
-  otp_ratio: 0.15
+  debit_ratio: 0.42
+  credit_refund_ratio: 0.18
+  otp_ratio: 0.13
   bill_ratio: 0.08
-  spam_promo_ratio: 0.07
+  info_ratio: 0.11
+  spam_promo_ratio: 0.08
 
 system_prompt: "Extract structured JSON from SMS. Output valid JSON only."

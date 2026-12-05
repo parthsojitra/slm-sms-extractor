@@ -135,7 +135,7 @@ def test_format_prompt_disables_qwen_thinking_and_handles_legacy_tokenizers():
     assert engine_stub.format_prompt(msgs) == "PROMPT:[VM-HDFCBK] Rs.100 debited from A/c **1234."
 
     # Also verify against the saved Qwen3.5 tokenizer when present on disk
-    saved_tok_dir = Path("output/qwen-sms-lora/runs/20261202_183039")
+    saved_tok_dir = Path("output/qwen-sms-qlora/runs/20261202_183039")
     if (saved_tok_dir / "tokenizer_config.json").exists():
         engine_stub.tokenizer = AutoTokenizer.from_pretrained(saved_tok_dir)
         rendered = engine_stub.format_prompt(msgs)
@@ -197,3 +197,132 @@ def test_extract_batch_slices_left_padded_prompts_cleanly():
     assert len(results) == 2
     assert all(r["fallback_used"] is False for r in results)
     assert all(r["entity"]["amount"] == 100.0 for r in results)
+
+
+def test_production_regex_fallback_and_strict_metrics():
+    """Verify production fallback classification (failed txns, phishing, FX) and metrics fixes."""
+    engine_stub = SMSExtractorEngine.__new__(SMSExtractorEngine)
+
+    failed_sms = (
+        "Transaction of Rs.1,499 at Zomato on HDFC Bank Card x4821 FAILED. No amount debited."
+    )
+    failed_res = engine_stub._fallback_regex_extraction(failed_sms)
+    assert failed_res.type == "info"
+    assert failed_res.amount == 1499.0
+    assert failed_res.account == "4821"
+
+    fx_sms = "International spend: USD 19.99 debited on Card XX9012 at OPENAI. Ref: TXN882190"
+    fx_res = engine_stub._fallback_regex_extraction(fx_sms)
+    assert fx_res.type == "debit"
+    assert fx_res.currency == "USD"
+    assert fx_res.amount == 19.99
+    assert fx_res.account == "9012"
+    assert fx_res.reference_id == "TXN882190"
+
+    kyc_sms = (
+        "Urgent: Your PAN & KYC pending! Account will be blocked today, update at tinyurl.com/kyc1"
+    )
+    kyc_res = engine_stub._fallback_regex_extraction(kyc_sms)
+    assert kyc_res.type == "spam"
+    assert kyc_res.spam is True
+
+    # Invalid JSON & missing merchant must NOT inflate field accuracies
+    report = compute_extraction_metrics(
+        predictions=[
+            "NOT VALID JSON",
+            '{"type":"debit","amount":500.0,"currency":"INR","merchant":null,"account":"4821","reference_id":"412345678901","date_time":"05-12-26","spam":false}',
+        ],
+        ground_truths=[
+            {
+                "type": "debit",
+                "amount": 100.0,
+                "currency": "INR",
+                "merchant": "Swiggy",
+                "account": "1111",
+                "reference_id": "999999999999",
+                "date_time": "04-12-26",
+                "spam": False,
+            },
+            {
+                "type": "debit",
+                "amount": 500.0,
+                "currency": "INR",
+                "merchant": "-",
+                "account": "4821",
+                "reference_id": "412345678901",
+                "date_time": "05-12-26",
+                "spam": False,
+            },
+        ],
+    )
+    assert report.valid_json_count == 1
+    assert report.amount_accuracy == 0.5
+    assert report.account_accuracy == 0.5
+    assert report.merchant_accuracy == 0.0
+    assert report.reference_id_accuracy == 0.5
+    assert report.date_time_accuracy == 0.5
+    assert report.per_type_accuracy["debit"] == 0.5
+
+
+def test_extract_batch_micro_batching_oom_backoff_and_release():
+    """Verify micro-batching chunks prompts, falls back to batch_size=1 on OOM, and releases model."""
+    import torch
+
+    call_sizes: list[int] = []
+
+    class _ChunkTokenizer:
+        pad_token_id = 0
+        eos_token_id = 2
+        padding_side = "right"
+
+        def apply_chat_template(
+            self, messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+        ):
+            return messages[1]["content"]
+
+        def __call__(self, prompts, **_kwargs):
+            n = len(prompts)
+            ids = torch.tensor([[10, 11]] * n)
+            mask = torch.ones_like(ids)
+
+            class _Batch(dict):
+                def __init__(self):
+                    super().__init__(input_ids=ids, attention_mask=mask)
+                    self.input_ids = ids
+                    self.attention_mask = mask
+
+                def to(self, _dev):
+                    return self
+
+            return _Batch()
+
+        def decode(self, _tokens, skip_special_tokens=True):
+            return '{"type":"debit","amount":100.0,"account":"1234","spam":false}'
+
+    class _OomOnMultiModel:
+        def generate(self, input_ids, **_kwargs):
+            n = int(input_ids.shape[0])
+            call_sizes.append(n)
+            if n > 1:
+                raise RuntimeError("MPS backend out of memory")
+            return torch.tensor([[10, 11, 99, 2]])
+
+    engine = SMSExtractorEngine.__new__(SMSExtractorEngine)
+    engine.model_id_or_path = "Qwen/Qwen3.5-4B"
+    engine.device = torch.device("cpu")
+    engine.max_new_tokens = 128
+    engine.temperature = 0.0
+    engine.top_p = 0.95
+    engine.enable_thinking = False
+    engine.tokenizer = _ChunkTokenizer()
+    engine.model = _OomOnMultiModel()
+
+    results = engine.extract_batch(["sms 1", "sms 2", "sms 3"], batch_size=2)
+    assert len(results) == 3
+    assert all(r["fallback_used"] is False for r in results)
+    # Chunk [0,1] attempted size=2 -> OOM -> retried 1+1; chunk [2] ran size=1
+    assert call_sizes == [2, 1, 1, 1]
+
+    engine.release()
+    assert engine.model is None
+    assert engine.tokenizer is None

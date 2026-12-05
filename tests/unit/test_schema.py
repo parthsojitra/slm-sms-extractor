@@ -86,3 +86,29 @@ def test_chat_sample_structure():
     assert dumped["messages"][0]["role"] == "system"
     assert dumped["messages"][1]["role"] == "user"
     assert dumped["messages"][2]["role"] == "assistant"
+
+
+def test_sms_entity_production_normalization_and_braced_json():
+    """Verify real-world currency/amount/account normalization and robust JSON parsing."""
+    entity = SMSEntity(
+        type="DEBIT",
+        amount="INR 1,450/-",
+        currency="Rs.",
+        merchant="Test {POS}",
+        account="Card 4821 (Axis)",
+        spam=False,
+    )
+    assert entity.type == "debit"
+    assert entity.amount == 1450.0
+    assert entity.currency == "INR"
+    assert entity.account == "4821"
+
+    fx = SMSEntity(type="debit", amount="USD 19.99", currency="usd", merchant="OPENAI")
+    assert fx.amount == 19.99
+    assert fx.currency == "USD"
+
+    raw = 'Result: {"type":"info","amount":649.0,"currency":"INR","merchant":"Cafe {North}","account":"7788","spam":false} extra'
+    parsed = SMSEntity.from_raw_text(raw)
+    assert parsed.type == "info"
+    assert parsed.merchant == "Cafe {North}"
+    assert parsed.account == "7788"

@@ -8,7 +8,7 @@ import torch
 from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from slm_sms.core.config import settings
+from slm_sms.core.config import settings, to_relative_path
 from slm_sms.models.model_loader import resolve_adapter_path
 
 
@@ -51,11 +51,12 @@ def main():
     print("Merging LoRA weights into base model...")
     merged_model = peft_model.merge_and_unload()
 
-    print(f"Saving merged standalone model to {out_path}...")
+    out_rel = to_relative_path(out_path) or str(out_path)
+    print(f"Saving merged standalone model to {out_rel}...")
     merged_model.save_pretrained(out_path, safe_serialization=args.safe_serialization)
     tokenizer.save_pretrained(out_path)
 
-    print(f"Successfully exported merged model to: {out_path}")
+    print(f"Successfully exported merged model to: {out_rel}")
 
 
 if __name__ == "__main__":

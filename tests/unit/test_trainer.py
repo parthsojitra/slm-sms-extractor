@@ -66,6 +66,7 @@ class DummyModel(PreTrainedModel):
 def dummy_tokenizer():
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
 
     tok = Tokenizer(
         WordLevel(
@@ -83,13 +84,15 @@ def dummy_tokenizer():
             unk_token="<unk>",
         )
     )
+    tok.pre_tokenizer = WhitespaceSplit()
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=tok)
     tokenizer.pad_token = "<pad>"
     tokenizer.eos_token = "<eos>"
     tokenizer.chat_template = (
         "{% for message in messages %}"
-        "{{ '<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>\n' }}"
+        "{{ '<|im_start|> ' + message['role'] + ' ' + message['content'] + ' <|im_end|> ' }}"
         "{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|im_start|> assistant ' }}{% endif %}"
     )
     return tokenizer
 
@@ -849,3 +852,166 @@ def test_qwen35_hybrid_all_linear_lora_and_metadata(tmp_path, dummy_tokenizer):
     meta = json.loads((p.output_dir / "run_metadata.json").read_text())
     assert meta["model_id"] == "Qwen/Qwen3.5-4B"
     assert meta["lora"]["target_modules"] == "all-linear"
+
+
+def test_completion_only_loss_masks_prompt_and_defaults_to_qwen_sms_qlora(tmp_path):
+    """Verify default output_dir rename and prompt-token masking under completion_only_loss."""
+    import json
+    from pathlib import Path
+
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import WhitespaceSplit
+
+    tok_obj = Tokenizer(
+        WordLevel(
+            {
+                "<unk>": 0,
+                "<pad>": 1,
+                "<eos>": 2,
+                "<|im_start|>": 3,
+                "<|im_end|>": 4,
+                "system": 5,
+                "user": 6,
+                "assistant": 7,
+                "sysprompt": 8,
+                "smsinput": 9,
+                "jsonanswer": 10,
+            },
+            unk_token="<unk>",
+        )
+    )
+    tok_obj.pre_tokenizer = WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=tok_obj)
+    tokenizer.pad_token = "<pad>"
+    tokenizer.eos_token = "<eos>"
+    tokenizer.chat_template = (
+        "{% for message in messages %}"
+        "{{ '<|im_start|> ' + message['role'] + ' ' + message['content'] + ' <|im_end|> ' }}"
+        "{% endfor %}"
+        "{% if add_generation_prompt %}{{ '<|im_start|> assistant ' }}{% endif %}"
+    )
+
+    default_pipeline = SMSTrainingPipeline()
+    assert default_pipeline.base_output_dir == Path("./output/qwen-sms-qlora")
+
+    ds = DatasetDict(
+        {
+            "train": Dataset.from_list(
+                [
+                    {
+                        "messages": [
+                            {"role": "system", "content": "sysprompt"},
+                            {"role": "user", "content": "smsinput"},
+                            {"role": "assistant", "content": "jsonanswer"},
+                        ]
+                    }
+                ]
+            )
+        }
+    )
+
+    comp_ds = SMSTrainingPipeline._to_completion_only_dataset(ds["train"], tokenizer)
+    assert set(comp_ds.column_names) == {"prompt", "completion"}
+    assert comp_ds[0]["prompt"].endswith("<|im_start|> assistant ")
+    assert comp_ds[0]["completion"] == "jsonanswer"
+
+    trainer = SFTTrainer(
+        model=DummyModel(DummyConfig()),
+        args=SFTConfig(
+            output_dir=str(tmp_path / "mask_check"),
+            per_device_train_batch_size=1,
+            max_steps=1,
+            use_cpu=True,
+            bf16=False,
+            fp16=False,
+            completion_only_loss=True,
+            report_to="none",
+        ),
+        train_dataset=comp_ds,
+        processing_class=tokenizer,
+    )
+    row = trainer.train_dataset[0]
+    prompt_len = len(tokenizer(comp_ds[0]["prompt"], add_special_tokens=False)["input_ids"])
+    assert prompt_len > 0
+    assert all(lbl == -100 for lbl in row["labels"][:prompt_len])
+    assert any(lbl != -100 for lbl in row["labels"][prompt_len:])
+
+    pipeline = SMSTrainingPipeline(
+        model_id="Qwen/Qwen3.5-4B",
+        output_dir=tmp_path / "qwen_qlora_out",
+        run_name="comp_mask",
+        versioned=True,
+    )
+    pipeline.model = DummyModel(DummyConfig())
+    pipeline.tokenizer = tokenizer
+    pipeline.train(
+        dataset=ds,
+        num_train_epochs=1,
+        per_device_train_batch_size=1,
+        eval_steps=None,
+        logging_steps=1,
+        completion_only_loss=True,
+    )
+    meta = json.loads((pipeline.output_dir / "run_metadata.json").read_text())
+    assert meta["training_params"]["completion_only_loss"] is True
+    assert (tmp_path / "qwen_qlora_out" / "latest").is_symlink()
+
+    pipeline.release()
+    assert pipeline.model is None
+    assert pipeline.tokenizer is None
+
+
+def test_sanitize_run_output_paths_removes_workspace_prefixes(tmp_path, monkeypatch):
+    """Ensure run_metadata.json and trainer_state.json never store local host prefixes."""
+    import json
+
+    import slm_sms.core.config as cfg_mod
+    from slm_sms.training.trainer import list_training_runs, sanitize_run_output_paths
+
+    fake_root = tmp_path / "repo"
+    run_dir = fake_root / "output" / "qwen-sms-qlora" / "runs" / "20261205_000001"
+    ckpt_dir = run_dir / "checkpoint-50"
+    ckpt_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(cfg_mod, "PROJECT_ROOT", fake_root.resolve())
+
+    (run_dir / "run_metadata.json").write_text(
+        json.dumps(
+            {
+                "run_id": "20261205_000001",
+                "output_dir": str(run_dir.resolve()),
+                "lineage": {"init_adapter_path": str(fake_root.resolve() / "output" / "base")},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (run_dir / "trainer_state.json").write_text(
+        json.dumps({"best_model_checkpoint": str(ckpt_dir.resolve())}),
+        encoding="utf-8",
+    )
+    (ckpt_dir / "trainer_state.json").write_text(
+        json.dumps({"best_model_checkpoint": str(ckpt_dir.resolve())}),
+        encoding="utf-8",
+    )
+
+    changed = sanitize_run_output_paths(run_dir)
+    assert changed == 3
+
+    meta = json.loads((run_dir / "run_metadata.json").read_text())
+    assert meta["output_dir"] == "output/qwen-sms-qlora/runs/20261205_000001"
+    assert meta["lineage"]["init_adapter_path"] == "output/base"
+
+    state = json.loads((run_dir / "trainer_state.json").read_text())
+    assert (
+        state["best_model_checkpoint"] == "output/qwen-sms-qlora/runs/20261205_000001/checkpoint-50"
+    )
+
+    ckpt_state = json.loads((ckpt_dir / "trainer_state.json").read_text())
+    assert (
+        ckpt_state["best_model_checkpoint"]
+        == "output/qwen-sms-qlora/runs/20261205_000001/checkpoint-50"
+    )
+
+    listed = list_training_runs(fake_root / "output" / "qwen-sms-qlora")
+    assert listed[0]["output_dir"] == "output/qwen-sms-qlora/runs/20261205_000001"

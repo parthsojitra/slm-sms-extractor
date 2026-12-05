@@ -30,6 +30,22 @@ class ExtractionMetricsReport:
     account_total: int = 0
     account_accuracy: float = 0.0
 
+    reference_id_matches: int = 0
+    reference_id_total: int = 0
+    reference_id_accuracy: float = 1.0
+
+    date_time_matches: int = 0
+    date_time_total: int = 0
+    date_time_accuracy: float = 1.0
+
+    otp_matches: int = 0
+    otp_total: int = 0
+    otp_accuracy: float = 1.0
+
+    currency_matches: int = 0
+    currency_total: int = 0
+    currency_accuracy: float = 1.0
+
     # Spam classification metrics
     spam_tp: int = 0
     spam_fp: int = 0
@@ -42,6 +58,7 @@ class ExtractionMetricsReport:
     # Overall entity score
     overall_score: float = 0.0
     field_scores: dict[str, float] = field(default_factory=dict)
+    per_type_accuracy: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +69,10 @@ class ExtractionMetricsReport:
             "amount_accuracy": round(self.amount_accuracy, 4),
             "merchant_accuracy": round(self.merchant_accuracy, 4),
             "account_accuracy": round(self.account_accuracy, 4),
+            "reference_id_accuracy": round(self.reference_id_accuracy, 4),
+            "date_time_accuracy": round(self.date_time_accuracy, 4),
+            "otp_accuracy": round(self.otp_accuracy, 4),
+            "currency_accuracy": round(self.currency_accuracy, 4),
             "spam_precision": round(self.spam_precision, 4),
             "spam_recall": round(self.spam_recall, 4),
             "spam_f1": round(self.spam_f1, 4),
@@ -74,8 +95,29 @@ def compute_extraction_metrics(
     if not ground_truths:
         return report
 
+    type_totals: dict[str, int] = {}
+    type_hits: dict[str, int] = {}
+
     for raw_pred, gt_dict in zip(predictions, ground_truths):
         gt = SMSEntity(**gt_dict) if isinstance(gt_dict, dict) else gt_dict
+        gt_type = gt.type.lower()
+        type_totals[gt_type] = type_totals.get(gt_type, 0) + 1
+
+        # Count field denominators across ALL ground-truth samples so parse errors cannot inflate accuracy
+        if gt.amount is not None:
+            report.amount_total += 1
+        if gt.merchant:
+            report.merchant_total += 1
+        if gt.account:
+            report.account_total += 1
+        if gt.reference_id:
+            report.reference_id_total += 1
+        if gt.date_time:
+            report.date_time_total += 1
+        if gt.otp:
+            report.otp_total += 1
+        if gt.currency:
+            report.currency_total += 1
 
         # Try parsing prediction
         pred: SMSEntity | None = None
@@ -83,7 +125,6 @@ def compute_extraction_metrics(
             pred = SMSEntity.from_raw_text(raw_pred)
             report.valid_json_count += 1
         except Exception:
-            # Invalid JSON prediction
             pass
 
         # Evaluate spam detection
@@ -102,30 +143,39 @@ def compute_extraction_metrics(
             continue
 
         # Type evaluation
-        if pred.type.lower() == gt.type.lower():
+        if pred.type.lower() == gt_type:
             report.type_matches += 1
+            type_hits[gt_type] = type_hits.get(gt_type, 0) + 1
 
         # Amount evaluation
-        if gt.amount is not None:
-            report.amount_total += 1
-            if pred.amount is not None and abs(pred.amount - gt.amount) < 0.5:
-                report.amount_matches += 1
+        if gt.amount is not None and pred.amount is not None and abs(pred.amount - gt.amount) < 0.5:
+            report.amount_matches += 1
 
-        # Merchant evaluation
-        if gt.merchant:
-            report.merchant_total += 1
-            if (
-                pred.merchant
-                and normalize_str(pred.merchant) in normalize_str(gt.merchant)
-                or normalize_str(gt.merchant) in normalize_str(pred.merchant or "")
-            ):
+        # Merchant evaluation (strict normalized substring match)
+        if gt.merchant and pred.merchant:
+            norm_pred = normalize_str(pred.merchant)
+            norm_gt = normalize_str(gt.merchant)
+            if norm_pred and norm_gt and (norm_pred in norm_gt or norm_gt in norm_pred):
                 report.merchant_matches += 1
 
         # Account evaluation
-        if gt.account:
-            report.account_total += 1
-            if pred.account and pred.account[-4:] == gt.account[-4:]:
-                report.account_matches += 1
+        if gt.account and pred.account and pred.account[-4:] == gt.account[-4:]:
+            report.account_matches += 1
+
+        # Reference ID, date/time, OTP, currency evaluation
+        if gt.reference_id and pred.reference_id:
+            if normalize_str(pred.reference_id) == normalize_str(gt.reference_id):
+                report.reference_id_matches += 1
+
+        if gt.date_time and pred.date_time:
+            if normalize_str(pred.date_time) == normalize_str(gt.date_time):
+                report.date_time_matches += 1
+
+        if gt.otp and pred.otp and pred.otp.strip() == gt.otp.strip():
+            report.otp_matches += 1
+
+        if gt.currency and pred.currency and pred.currency.upper() == gt.currency.upper():
+            report.currency_matches += 1
 
     # Calculate ratios
     n = report.total_samples
@@ -141,6 +191,21 @@ def compute_extraction_metrics(
     report.account_accuracy = (
         report.account_matches / report.account_total if report.account_total > 0 else 1.0
     )
+    report.reference_id_accuracy = (
+        report.reference_id_matches / report.reference_id_total
+        if report.reference_id_total > 0
+        else 1.0
+    )
+    report.date_time_accuracy = (
+        report.date_time_matches / report.date_time_total if report.date_time_total > 0 else 1.0
+    )
+    report.otp_accuracy = report.otp_matches / report.otp_total if report.otp_total > 0 else 1.0
+    report.currency_accuracy = (
+        report.currency_matches / report.currency_total if report.currency_total > 0 else 1.0
+    )
+    report.per_type_accuracy = {
+        t: round(type_hits.get(t, 0) / total, 4) for t, total in sorted(type_totals.items())
+    }
 
     # Spam PR / F1
     precision_denom = report.spam_tp + report.spam_fp
@@ -172,6 +237,10 @@ def compute_extraction_metrics(
         "amount": report.amount_accuracy,
         "merchant": report.merchant_accuracy,
         "account": report.account_accuracy,
+        "reference_id": report.reference_id_accuracy,
+        "date_time": report.date_time_accuracy,
+        "otp": report.otp_accuracy,
+        "currency": report.currency_accuracy,
         "spam_f1": report.spam_f1,
     }
 

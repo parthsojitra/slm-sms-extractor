@@ -18,9 +18,11 @@ from peft import PeftModel
 from transformers import PreTrainedTokenizer
 from trl import SFTConfig, SFTTrainer
 
+from slm_sms.core.config import strip_repo_path_prefix, to_relative_path
 from slm_sms.core.logging import get_logger
 from slm_sms.core.telemetry import get_tracer
 from slm_sms.models.model_loader import (
+    clear_device_cache,
     get_device_and_dtype,
     get_lora_config,
     load_model,
@@ -69,7 +71,7 @@ def _collect_git_context() -> dict[str, Any] | None:
         return None
 
 
-def list_training_runs(output_dir: str | Path = "./output/qwen-sms-lora") -> list[dict[str, Any]]:
+def list_training_runs(output_dir: str | Path = "./output/qwen-sms-qlora") -> list[dict[str, Any]]:
     """List versioned training runs sorted newest-first with `is_latest` status."""
     base = Path(output_dir)
     runs_dir = base / "runs"
@@ -91,10 +93,39 @@ def list_training_runs(output_dir: str | Path = "./output/qwen-sms-lora") -> lis
                 data = {"run_id": run_path.name}
         else:
             data = {"run_id": run_path.name}
-        data["output_dir"] = str(run_path)
+        data = strip_repo_path_prefix(data)
+        data["output_dir"] = to_relative_path(run_path) or str(run_path)
         data["is_latest"] = bool(latest_resolved and run_path.resolve() == latest_resolved)
         entries.append(data)
     return entries
+
+
+def sanitize_run_output_paths(run_dir: str | Path) -> int:
+    """Rewrite workspace-absolute paths inside run JSON/markdown artifacts to relative paths."""
+    root = Path(run_dir)
+    if not root.exists():
+        return 0
+    updated = 0
+    for target in list(root.glob("*.json")) + list(root.glob("checkpoint-*/*.json")):
+        if not target.is_file():
+            continue
+        try:
+            raw_text = target.read_text(encoding="utf-8")
+            parsed = json.loads(raw_text)
+        except Exception:
+            continue
+        cleaned = strip_repo_path_prefix(parsed)
+        if cleaned != parsed:
+            target.write_text(json.dumps(cleaned, indent=2) + "\n", encoding="utf-8")
+            updated += 1
+    readme = root / "README.md"
+    if readme.is_file():
+        raw_md = readme.read_text(encoding="utf-8")
+        cleaned_md = strip_repo_path_prefix(raw_md)
+        if cleaned_md != raw_md:
+            readme.write_text(cleaned_md, encoding="utf-8")
+            updated += 1
+    return updated
 
 
 class SMSTrainingPipeline:
@@ -103,7 +134,7 @@ class SMSTrainingPipeline:
     def __init__(
         self,
         model_id: str = "Qwen/Qwen3.5-4B",
-        output_dir: str | Path = "./output/qwen-sms-lora",
+        output_dir: str | Path = "./output/qwen-sms-qlora",
         lora_r: int = 16,
         lora_alpha: int = 32,
         lora_dropout: float = 0.05,
@@ -121,7 +152,7 @@ class SMSTrainingPipeline:
         init_adapter_path: str | Path | None = None,
     ):
         self.model_id = model_id
-        self.base_output_dir = Path(output_dir)
+        self.base_output_dir = Path(to_relative_path(output_dir) or str(output_dir))
         self.versioned = versioned
         self.description = description
         self.latest_path = self.base_output_dir / "latest"
@@ -158,6 +189,12 @@ class SMSTrainingPipeline:
 
         self.tokenizer: PreTrainedTokenizer | None = None
         self.model: PeftModel | None = None
+
+    def release(self) -> None:
+        """Unload model/tokenizer references and release device allocator caches."""
+        self.model = None
+        self.tokenizer = None
+        clear_device_cache()
 
     def _allocate_run_dir(self, run_name: str | None = None) -> tuple[str, Path]:
         """Determine the output directory for this training run.
@@ -236,7 +273,8 @@ class SMSTrainingPipeline:
             for candidate_dir in search_dirs:
                 found = _latest_checkpoint_in(candidate_dir)
                 if found is not None:
-                    return str(found.resolve())
+                    resolved_found = found.resolve()
+                    return to_relative_path(resolved_found) or str(resolved_found)
             raise FileNotFoundError(
                 f"No checkpoint-* directory found under {self.output_dir} or {self.base_output_dir}"
             )
@@ -245,11 +283,14 @@ class SMSTrainingPipeline:
         resolved = Path(resolve_adapter_path(raw) or raw)
         nested = _latest_checkpoint_in(resolved)
         if nested is not None:
-            return str(nested.resolve())
+            resolved_nested = nested.resolve()
+            return to_relative_path(resolved_nested) or str(resolved_nested)
         if (resolved / "trainer_state.json").exists():
-            return str(resolved.resolve())
+            resolved_target = resolved.resolve()
+            return to_relative_path(resolved_target) or str(resolved_target)
         if (raw / "trainer_state.json").exists():
-            return str(raw.resolve())
+            resolved_raw = raw.resolve()
+            return to_relative_path(resolved_raw) or str(resolved_raw)
 
         raise FileNotFoundError(
             f"Checkpoint not found (missing trainer_state.json or checkpoint-*): {resume_from_checkpoint}"
@@ -275,40 +316,42 @@ class SMSTrainingPipeline:
         else:
             serialized_targets = []
 
-        metadata = {
-            "run_id": self.run_id,
-            "description": description if description is not None else self.description,
-            "model_id": self.model_id,
-            "tuning_mode": self.tuning_mode,
-            "created_at_utc": datetime.now(UTC).isoformat(),
-            "output_dir": str(self.output_dir),
-            "versioned": self.versioned,
-            "lineage": lineage or {},
-            "git": _collect_git_context(),
-            "dataset": dataset_info or {},
-            "lora": {
+        metadata = strip_repo_path_prefix(
+            {
+                "run_id": self.run_id,
+                "description": description if description is not None else self.description,
+                "model_id": self.model_id,
                 "tuning_mode": self.tuning_mode,
-                "r": self.lora_config.r,
-                "lora_alpha": self.lora_config.lora_alpha,
-                "lora_dropout": self.lora_config.lora_dropout,
-                "target_modules": serialized_targets,
-                "use_4bit": self.use_4bit,
-                "use_8bit": self.use_8bit,
-                **(
-                    {
-                        "quant_type": self.bnb_4bit_quant_type,
-                        "double_quant": self.bnb_4bit_use_double_quant,
-                        "compute_dtype": str(self.bnb_4bit_compute_dtype),
-                    }
-                    if self.tuning_mode == "qlora"
-                    else {}
-                ),
-            },
-            "training_params": training_params or {},
-            "metrics": metrics,
-        }
+                "created_at_utc": datetime.now(UTC).isoformat(),
+                "output_dir": to_relative_path(self.output_dir) or str(self.output_dir),
+                "versioned": self.versioned,
+                "lineage": lineage or {},
+                "git": _collect_git_context(),
+                "dataset": dataset_info or {},
+                "lora": {
+                    "tuning_mode": self.tuning_mode,
+                    "r": self.lora_config.r,
+                    "lora_alpha": self.lora_config.lora_alpha,
+                    "lora_dropout": self.lora_config.lora_dropout,
+                    "target_modules": serialized_targets,
+                    "use_4bit": self.use_4bit,
+                    "use_8bit": self.use_8bit,
+                    **(
+                        {
+                            "quant_type": self.bnb_4bit_quant_type,
+                            "double_quant": self.bnb_4bit_use_double_quant,
+                            "compute_dtype": str(self.bnb_4bit_compute_dtype),
+                        }
+                        if self.tuning_mode == "qlora"
+                        else {}
+                    ),
+                },
+                "training_params": training_params or {},
+                "metrics": metrics,
+            }
+        )
         meta_file = self.output_dir / "run_metadata.json"
-        meta_file.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        meta_file.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
 
     def initialize_model_and_tokenizer(self, adapter_path: str | Path | None = None) -> None:
         """Load tokenizer, base model, and apply fresh or checkpoint LoRA weights."""
@@ -350,6 +393,49 @@ class SMSTrainingPipeline:
                 adapter_path=effective_adapter,
             )
 
+    @staticmethod
+    def _to_completion_only_dataset(
+        ds: Dataset,
+        tokenizer: PreTrainedTokenizer | None,
+    ) -> Dataset:
+        """Convert conversational `messages` splits to `prompt`+`completion` for assistant-only loss."""
+        cols = getattr(ds, "column_names", []) or []
+        if "prompt" in cols and "completion" in cols:
+            return ds
+        if (
+            "messages" not in cols
+            or tokenizer is None
+            or not getattr(tokenizer, "chat_template", None)
+        ):
+            return ds
+
+        rows: list[dict[str, str]] = []
+        for item in ds:
+            msgs = item.get("messages")
+            if not msgs or len(msgs) < 2 or msgs[-1].get("role") != "assistant":
+                return ds
+            prompt_msgs = msgs[:-1]
+            try:
+                prompt_str = tokenizer.apply_chat_template(
+                    prompt_msgs,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                    enable_thinking=False,
+                )
+            except TypeError:
+                prompt_str = tokenizer.apply_chat_template(
+                    prompt_msgs,
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+            rows.append(
+                {
+                    "prompt": prompt_str,
+                    "completion": str(msgs[-1]["content"]),
+                }
+            )
+        return Dataset.from_list(rows)
+
     def train(
         self,
         dataset: DatasetDict | Dataset | dict[str, Any],
@@ -358,7 +444,7 @@ class SMSTrainingPipeline:
         per_device_eval_batch_size: int | None = None,
         gradient_accumulation_steps: int = 16,
         learning_rate: float = 2e-4,
-        max_length: int = 256,
+        max_length: int = 512,
         warmup_ratio: float = 0.05,
         logging_steps: int = 10,
         eval_steps: int | None = 50,
@@ -367,6 +453,7 @@ class SMSTrainingPipeline:
         load_best_model_at_end: bool = False,
         description: str | None = None,
         resume_from_checkpoint: str | Path | bool | None = None,
+        completion_only_loss: bool = True,
     ) -> dict[str, Any]:
         """Execute SFT training loop on the dataset.
 
@@ -405,6 +492,7 @@ class SMSTrainingPipeline:
             run_span.set_attribute("slm.training.epochs", num_train_epochs)
             run_span.set_attribute("slm.training.batch_size", per_device_train_batch_size)
             run_span.set_attribute("slm.training.learning_rate", learning_rate)
+            run_span.set_attribute("slm.training.completion_only_loss", completion_only_loss)
 
             # Reclaim any lingering tensors on unified/GPU memory before loading or training
             gc.collect()
@@ -438,6 +526,11 @@ class SMSTrainingPipeline:
             else:
                 train_dataset = dataset
                 eval_dataset = None
+
+            if completion_only_loss:
+                train_dataset = self._to_completion_only_dataset(train_dataset, self.tokenizer)
+                if eval_dataset is not None:
+                    eval_dataset = self._to_completion_only_dataset(eval_dataset, self.tokenizer)
 
             _, _, dev_name = get_device_and_dtype()
             run_span.set_attribute("slm.device", dev_name)
@@ -493,8 +586,17 @@ class SMSTrainingPipeline:
             if "prediction_loss_only" in sft_fields:
                 config_kwargs["prediction_loss_only"] = True
 
+            if "completion_only_loss" in sft_fields:
+                train_cols = getattr(train_dataset, "column_names", []) or []
+                use_comp_loss = (
+                    completion_only_loss and "prompt" in train_cols and "completion" in train_cols
+                )
+                config_kwargs["completion_only_loss"] = use_comp_loss
+
             if dev_name == "mps" and "torch_empty_cache_steps" in sft_fields:
                 config_kwargs["torch_empty_cache_steps"] = 10
+            if dev_name == "mps" and "dataloader_pin_memory" in sft_fields:
+                config_kwargs["dataloader_pin_memory"] = False
 
             # Gradient/activation checkpointing compatibility (renamed in transformers v5)
             if "activation_checkpointing" in sft_fields:
@@ -578,7 +680,8 @@ class SMSTrainingPipeline:
                         sft_span.set_attribute(f"slm.train.{k}", v)
 
             # Save the fine-tuned LoRA adapter and tokenizer
-            logger.info("Saving fine-tuned adapter", extra={"output_dir": str(self.output_dir)})
+            rel_out_dir = to_relative_path(self.output_dir) or str(self.output_dir)
+            logger.info("Saving fine-tuned adapter", extra={"output_dir": rel_out_dir})
             trainer.save_model(str(self.output_dir))
             if self.tokenizer is not None:
                 self.tokenizer.save_pretrained(str(self.output_dir))
@@ -599,6 +702,10 @@ class SMSTrainingPipeline:
                 trainer.save_metrics("eval", eval_metrics)
                 metrics.update(eval_metrics)
 
+            # Release trainer & AdamW optimizer buffers immediately before downstream inference
+            del trainer
+            clear_device_cache()
+
             # Persist run metadata and atomically promote `latest` pointer only after full success
             dataset_info: dict[str, int] = {"train_samples": len(train_dataset)}
             if eval_dataset is not None:
@@ -613,12 +720,17 @@ class SMSTrainingPipeline:
                 "max_length": max_length,
                 "warmup_ratio": warmup_ratio,
                 "gradient_checkpointing": effective_grad_ckpt,
+                "completion_only_loss": completion_only_loss,
                 "eval_steps": eval_steps if has_eval else None,
                 "device": dev_name,
             }
             lineage = {
-                "init_adapter_path": self.init_adapter_path,
-                "resume_from_checkpoint": resolved_resume,
+                "init_adapter_path": to_relative_path(self.init_adapter_path)
+                if self.init_adapter_path
+                else None,
+                "resume_from_checkpoint": to_relative_path(resolved_resume)
+                if resolved_resume
+                else None,
             }
             self._write_run_metadata(
                 metrics,
@@ -627,6 +739,7 @@ class SMSTrainingPipeline:
                 training_params=training_params,
                 lineage=lineage,
             )
+            sanitize_run_output_paths(self.output_dir)
             self._update_latest_symlink()
 
             metrics["run_id"] = self.run_id
@@ -634,11 +747,15 @@ class SMSTrainingPipeline:
             if run_description:
                 metrics["description"] = run_description
             if self.init_adapter_path:
-                metrics["init_adapter_path"] = self.init_adapter_path
+                metrics["init_adapter_path"] = (
+                    to_relative_path(self.init_adapter_path) or self.init_adapter_path
+                )
             if resolved_resume:
-                metrics["resume_from_checkpoint"] = resolved_resume
-            metrics["output_dir"] = str(self.output_dir)
+                metrics["resume_from_checkpoint"] = (
+                    to_relative_path(resolved_resume) or resolved_resume
+                )
+            metrics["output_dir"] = rel_out_dir
             if self.versioned:
-                metrics["latest_path"] = str(self.latest_path)
+                metrics["latest_path"] = to_relative_path(self.latest_path) or str(self.latest_path)
 
             return metrics

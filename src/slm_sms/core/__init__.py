@@ -1,6 +1,12 @@
 """Cross-cutting core infrastructure: settings, logging, and OpenTelemetry."""
 
-from slm_sms.core.config import Settings, load_yaml_config, settings
+from slm_sms.core.config import (
+    Settings,
+    load_yaml_config,
+    settings,
+    strip_repo_path_prefix,
+    to_relative_path,
+)
 from slm_sms.core.logging import configure_logging, get_logger
 from slm_sms.core.telemetry import (
     configure_telemetry,
@@ -31,4 +37,6 @@ __all__ = [
     "run_in_executor_with_context",
     "settings",
     "shutdown_telemetry",
+    "strip_repo_path_prefix",
+    "to_relative_path",
 ]
