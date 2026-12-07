@@ -95,7 +95,7 @@ flowchart TD
 ## 📂 Project Directory Structure
 
 ```text
-SLMTraining/
+slm-sms-extractor/
 ├── pyproject.toml                        # UV project definition, scripts, Ruff, Pytest & Coverage config
 ├── uv.lock                               # Locked dependency graph
 ├── Makefile                              # Dev, data, train, evaluate, serve, notebook-run, & test targets
@@ -178,7 +178,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ### 2. Sync Dependencies
 ```bash
-cd SLMTraining
+cd slm-sms-extractor
 
 # Core dependencies only
 uv sync
